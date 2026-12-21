@@ -260,7 +260,7 @@ def main():
                     ord_img = sp_order_map.get(box.species_name.lower(), fallback_order)
                     if ord_img not in order_folders:
                         ord_img = fallback_order
-                    upload_or_update(order_folders[ord_img], fname, local_png, "image/png")
+                    #upload_or_update(order_folders[ord_img], fname, local_png, "image/png")
 
                     ckpt["img_records"].append({
                         "image_file": fname,
