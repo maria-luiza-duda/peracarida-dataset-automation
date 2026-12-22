@@ -637,7 +637,40 @@ def main():
                             os.remove(png_path)
 
     # Atualiza CSVs de saída no Drive
-    pd.DataFrame(ckpt["desc_records"]).to_csv("work/peracarida_descricoes_vlm.csv", index=False, encoding="utf-8-sig")
+    desc_columns = [
+        "species_id",
+        "pdf_sha256",
+        "pdf_file",
+        "doi",
+        "true_year",
+        "article_language",
+        "order_original_folder",
+        "order_corrected",
+        "species_name",
+        "taxonomic_status",
+        "specimen_provenance_text",
+        "body_length_mm",
+        "geometric_cues_3d",
+        "cited_figure_numbers",
+        "diagnosis_habitus",
+        "carapace_cephalon",
+        "thorax_pereon",
+        "abdomen_pleon_telson",
+        "notes_multimodal_or_editorial",
+    ]
+    if ckpt["desc_records"]:
+        df_desc = pd.json_normalize(ckpt["desc_records"], sep="_")
+        for col in df_desc.columns:
+            df_desc[col] = df_desc[col].apply(
+                lambda v: ";".join(str(x) for x in v) if isinstance(v, (list, tuple)) else v
+            )
+        ordered_cols = [c for c in desc_columns if c in df_desc.columns] + [
+            c for c in df_desc.columns if c not in desc_columns
+        ]
+        df_desc = df_desc[ordered_cols]
+    else:
+        df_desc = pd.DataFrame(columns=desc_columns)
+    df_desc.to_csv("work/peracarida_descricoes_vlm.csv", index=False, encoding="utf-8-sig")
     upload_or_update(vlm_desc_id, "peracarida_descricoes_vlm.csv", "work/peracarida_descricoes_vlm.csv", "text/csv")
 
     pd.DataFrame(ckpt["img_records"]).to_csv("work/peracarida_imagens_vlm.csv", index=False, encoding="utf-8-sig")
