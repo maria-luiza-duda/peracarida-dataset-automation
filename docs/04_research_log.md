@@ -11,6 +11,7 @@ Registro cronológico curto de decisões técnicas, auditorias e riscos em abert
 | 2026-12 | Separação de repositórios | `peracarida-dataset-automation` mantém o código do pipeline VLM; este repositório gerencia a tese, documentos, experimentos e issues |
 | 2026-12-22 | Criação deste repositório privado (`tese-observabilidade-3d-cin-ufpe`) | Estrutura de documentação, 21 labels, 5 milestones e 20 issues para acompanhamento Pré-Qualificação → Defesa |
 | 2026-12-22 | Ajuste anti-timeout no workflow de `peracarida-dataset-automation` | `python -u`, `timeout-minutes: 150`, lote de `30` PDFs e retry curto `(5s, 15s)` após `checkpoint_vlm.json` atingir `189/523` PDFs |
+| 2026-12-22 | Documentação da Revisão Rápida (*Related Work*) — Dataset Multimodal de Peracarida | Criados `ACTIVITIES.md` e `DATASET_CARD.md`: 3 eixos, strings booleanas (Scopus, WoS, IEEE, ACM), esboço de tabela (6 colunas) e estrutura de 5 parágrafos concluídos; execução das buscas, triagem Rayyan (8–12 refs) e auditoria `.bib`/`.tex` pendentes |
 
 ## Riscos e Mitigações
 
