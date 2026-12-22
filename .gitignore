@@ -1,0 +1,67 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Ambiente e credenciais (NUNCA versionar)
+.env
+.env.*
+*service_account*.json
+*credentials*.json
+*token*.json
+*.pem
+*.key
+
+# LaTeX / Overleaf build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.idx
+*.ilg
+*.ind
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.snm
+*.synctex.gz
+*.toc
+*.xdv
+
+# Dados pesados e artefatos binários (manter no Google Drive / Zenodo)
+*.pdf
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.obj
+*.ply
+*.stl
+*.glb
+*.gltf
+*.tif
+*.tiff
+*.png
+*.jpg
+*.jpeg
+
+# Permitir imagens pequenas/diagramas apenas se explicitamente forçados (git add -f)
+!docs/assets/.gitkeep
+
+# Notebooks checkpoints & caches
+.ipynb_checkpoints/
+.cache/
+
+# SO / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
