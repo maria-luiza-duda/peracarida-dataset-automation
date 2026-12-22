@@ -13,12 +13,12 @@ from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
 # CONFIGURAÇÕES
 # ==============================================================================
 GEMINI_MODEL = "gemini-3.1-flash-lite"
-MAX_PDFS_PER_DAY = 45
+MAX_PDFS_PER_DAY = 30
 REQUEST_SLEEP_SEC = 5.5
 DETECT_DPI = 140
 CROP_DPI = 300
 MAX_PLATES = 10
-GEMINI_RETRY_DELAYS = (15, 30, 45)
+GEMINI_RETRY_DELAYS = (5, 15)
 
 SINGLE_SPECIMEN_TYPES = {"holotype", "lectotype", "neotype", "allotype"}
 TAXONOMIC_STOPWORDS = {"sp", "nov", "spp", "aff", "cf", "gen", "et", "comb", "stat", "n", "indet", "gr"}
@@ -132,7 +132,7 @@ def call_gemini_with_retry(
     retry_delays=GEMINI_RETRY_DELAYS,
     client=None,
 ):
-    """Executa generate_content com retry progressivo (15s, 30s, 45s) para 503/rede e parada imediata em 429."""
+    """Executa generate_content com retry progressivo (5s, 15s) para 503/rede e parada imediata em 429."""
     active_client = client or gemini_client
     if active_client is None:
         raise RuntimeError("Cliente Gemini não inicializado.")
