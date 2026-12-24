@@ -1,4 +1,4 @@
-import os, json, time, io, re, math, difflib
+import os, json, time, io, re, math, difflib, ssl
 import fitz  # PyMuPDF
 import pandas as pd
 from PIL import Image
@@ -7,6 +7,7 @@ from typing import List, Optional, Literal
 from google import genai
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
 
 # ==============================================================================
@@ -44,21 +45,34 @@ BINDING_COLUMNS = [
 ]
 
 PERACARIDA_FOLDER_ID = None
+_drive_creds = None
 drive_service = None
 gemini_client = None
 
 
+def rebuild_drive_service():
+    """Recria o cliente do Google Drive para recuperar conexões SSL/HTTP quebradas."""
+    global _drive_creds, drive_service
+    if _drive_creds is None:
+        sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
+        _drive_creds = service_account.Credentials.from_service_account_info(
+            sa_info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+    drive_service = build("drive", "v3", credentials=_drive_creds, cache_discovery=False)
+    return drive_service
+
+
 def init_clients():
     """Inicializa os clientes do Google Drive e Gemini a partir das variáveis de ambiente."""
-    global PERACARIDA_FOLDER_ID, drive_service, gemini_client
+    global PERACARIDA_FOLDER_ID, _drive_creds, drive_service, gemini_client
     PERACARIDA_FOLDER_ID = os.environ["GDRIVE_PERACARIDA_FOLDER_ID"]
     gemini_api_key = os.environ["GEMINI_API_KEY"]
     sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
 
-    creds = service_account.Credentials.from_service_account_info(
+    _drive_creds = service_account.Credentials.from_service_account_info(
         sa_info, scopes=["https://www.googleapis.com/auth/drive"]
     )
-    drive_service = build("drive", "v3", credentials=creds)
+    drive_service = build("drive", "v3", credentials=_drive_creds, cache_discovery=False)
     gemini_client = genai.Client(api_key=gemini_api_key)
 
 
@@ -67,6 +81,10 @@ def init_clients():
 # ==============================================================================
 class GeminiQuotaExhaustedError(Exception):
     """Exceção dedicada para erro 429 RESOURCE_EXHAUSTED da API Gemini."""
+
+
+class GeminiEmptyResponseError(Exception):
+    """Exceção dedicada para resposta vazia ou None da API Gemini."""
 
 
 def _get_error_status_code(exc):
@@ -144,15 +162,21 @@ def call_gemini_with_retry(
     max_retries = len(retry_delays)
     for attempt in range(max_retries + 1):
         try:
-            return active_client.models.generate_content(**kwargs)
+            resp = active_client.models.generate_content(**kwargs)
+            resp_text = getattr(resp, "text", None) if resp is not None else None
+            if resp_text is None or not str(resp_text).strip():
+                raise GeminiEmptyResponseError("resposta vazia da API Gemini (text=None ou vazio)")
+            return resp
         except Exception as e:
             if _is_quota_exhausted_error(e):
                 raise GeminiQuotaExhaustedError(str(e)) from e
 
-            if _is_transient_gemini_error(e) and attempt < max_retries:
+            is_retryable = isinstance(e, GeminiEmptyResponseError) or _is_transient_gemini_error(e)
+            if is_retryable and attempt < max_retries:
                 wait_sec = retry_delays[attempt]
+                reason = "resposta vazia da API" if isinstance(e, GeminiEmptyResponseError) else str(e)[:120]
                 print(
-                    f"  ⏳ Erro temporário na API Gemini ({str(e)[:120]}). "
+                    f"  ⏳ Erro temporário na API Gemini ({reason}). "
                     f"Tentativa {attempt + 1}/{max_retries} em {wait_sec}s..."
                 )
                 time.sleep(wait_sec)
@@ -162,31 +186,112 @@ def call_gemini_with_retry(
 
 
 # ==============================================================================
-# FUNÇÕES AUXILIARES DE GOOGLE DRIVE
+# FUNÇÕES AUXILIARES E RESILIÊNCIA DO GOOGLE DRIVE
 # ==============================================================================
+def _is_ssl_error(exc):
+    if isinstance(exc, ssl.SSLError):
+        return True
+    msg = str(exc).upper()
+    return any(
+        tok in msg
+        for tok in ("SSL", "UNEXPECTED_EOF_WHILE_READING", "EOF OCCURRED", "DECRYPTION_FAILED")
+    )
+
+
+def _is_transient_drive_error(exc):
+    if _is_ssl_error(exc):
+        return True
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionError, TimeoutError, OSError)):
+        return True
+    if isinstance(exc, HttpError):
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if isinstance(status, int) and status >= 500:
+            return True
+    msg = str(exc).upper()
+    return any(
+        tok in msg
+        for tok in (
+            "BROKEN PIPE",
+            "CONNECTION RESET",
+            "RESET BY PEER",
+            "TIMED OUT",
+            "TIMEOUT",
+            "REMOTE PROTOCOL",
+            "SERVER DISCONNECTED",
+            "TEMPORARY FAILURE",
+        )
+    )
+
+
+def drive_execute_with_retry(request, retries=3, backoff=5, rebuild_on_ssl=True):
+    """Executa request.execute() do Drive com retry progressivo para SSL, rede e HttpError 5xx."""
+    for attempt in range(retries + 1):
+        try:
+            return request.execute(num_retries=retries)
+        except Exception as e:
+            if not _is_transient_drive_error(e) or attempt >= retries:
+                raise
+            wait_sec = backoff * (2 ** attempt)
+            ssl_hit = _is_ssl_error(e)
+            print(
+                f"  ⏳ Erro temporário no Google Drive ({type(e).__name__}: {str(e)[:120]}). "
+                f"Tentativa {attempt + 1}/{retries} em {wait_sec}s..."
+            )
+            if ssl_hit and rebuild_on_ssl:
+                try:
+                    rebuild_drive_service()
+                    print("  🔄 Cliente do Google Drive recriado após falha de SSL.")
+                except Exception as rebuild_exc:
+                    print(f"  ⚠️ Falha ao recriar cliente do Drive: {str(rebuild_exc)[:120]}")
+            time.sleep(wait_sec)
+
+
 def find_child(parent_id, name, is_folder=False):
     mime_filter = "and mimeType='application/vnd.google-apps.folder'" if is_folder else ""
     q = f"'{parent_id}' in parents and name='{name}' and trashed=false {mime_filter}"
-    res = drive_service.files().list(q=q, fields="files(id, name)").execute()
+    req = drive_service.files().list(q=q, fields="files(id, name)")
+    res = drive_execute_with_retry(req, retries=3, backoff=5, rebuild_on_ssl=True)
     files = res.get("files", [])
     return files[0]["id"] if files else None
 
-def download_file(file_id, dest_path):
-    req = drive_service.files().get_media(fileId=file_id)
-    with io.FileIO(dest_path, "wb") as fh:
-        downloader = MediaIoBaseDownload(fh, req)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
 
-def upload_or_update(parent_id, filename, local_path, mime_type="application/octet-stream"):
+def download_file(file_id, dest_path, retries=3, backoff=5):
+    for attempt in range(retries + 1):
+        try:
+            req = drive_service.files().get_media(fileId=file_id)
+            with io.FileIO(dest_path, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk(num_retries=retries)
+            return
+        except Exception as e:
+            if not _is_transient_drive_error(e) or attempt >= retries:
+                raise
+            wait_sec = backoff * (2 ** attempt)
+            if _is_ssl_error(e):
+                try:
+                    rebuild_drive_service()
+                    print("  🔄 Cliente do Google Drive recriado após falha de SSL no download.")
+                except Exception as rebuild_exc:
+                    print(f"  ⚠️ Falha ao recriar cliente do Drive: {str(rebuild_exc)[:120]}")
+            print(
+                f"  ⏳ Falha no download do Drive ({file_id}): {type(e).__name__}: {str(e)[:120]}. "
+                f"Tentativa {attempt + 1}/{retries} em {wait_sec}s..."
+            )
+            time.sleep(wait_sec)
+
+
+def upload_or_update(parent_id, filename, local_path, mime_type="application/octet-stream", retries=3, backoff=5):
     existing_id = find_child(parent_id, filename)
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=True)
     if existing_id:
-        drive_service.files().update(fileId=existing_id, media_body=media).execute()
+        req = drive_service.files().update(fileId=existing_id, media_body=media)
+        drive_execute_with_retry(req, retries=retries, backoff=backoff, rebuild_on_ssl=True)
         return existing_id
     meta = {"name": filename, "parents": [parent_id]}
-    created = drive_service.files().create(body=meta, media_body=media, fields="id").execute()
+    req = drive_service.files().create(body=meta, media_body=media, fields="id")
+    created = drive_execute_with_retry(req, retries=retries, backoff=backoff, rebuild_on_ssl=True)
     return created["id"]
 
 def slugify(txt, max_len=35):
@@ -518,12 +623,20 @@ def main():
                     "Preencha os 4 blocos macroscópicos no idioma original e exclua peças bucais/apêndices.\n"
                     f"<<<ARTICLE_TEXT>>>\n{art_text}\n<<<END_ARTICLE_TEXT>>>"
                 )
-                resp_txt = call_gemini_with_retry(
-                    contents=prompt_txt,
-                    config={"response_mime_type": "application/json", "response_schema": ArticleExtractionResult},
-                )
+                try:
+                    resp_txt = call_gemini_with_retry(
+                        contents=prompt_txt,
+                        config={"response_mime_type": "application/json", "response_schema": ArticleExtractionResult},
+                    )
+                except GeminiEmptyResponseError:
+                    print(f"  ⚠️ {pdf_name} ignorado neste lote: resposta vazia da API (extração de texto).")
+                    continue
                 time.sleep(REQUEST_SLEEP_SEC)
-                text_res = ArticleExtractionResult.model_validate_json(resp_txt.text)
+                raw_txt_json = getattr(resp_txt, "text", None) if resp_txt is not None else None
+                if raw_txt_json is None or not str(raw_txt_json).strip():
+                    print(f"  ⚠️ {pdf_name} ignorado neste lote: resposta vazia da API (extração de texto).")
+                    continue
+                text_res = ArticleExtractionResult.model_validate_json(raw_txt_json)
 
                 sp_order_map = {}
                 for sp in text_res.species:
@@ -571,12 +684,20 @@ def main():
                         "Ignore apêndices dissecados. Formato obrigatório de box_2d: [ymin, xmin, ymax, xmax] normalizado 0-1000.\n"
                         f"Texto da página:\n{ptext}"
                     )
-                    resp_vis = call_gemini_with_retry(
-                        contents=[img_det, prompt_vis],
-                        config={"response_mime_type": "application/json", "response_schema": PlateDetectionResult},
-                    )
+                    try:
+                        resp_vis = call_gemini_with_retry(
+                            contents=[img_det, prompt_vis],
+                            config={"response_mime_type": "application/json", "response_schema": PlateDetectionResult},
+                        )
+                    except GeminiEmptyResponseError:
+                        print(f"  ⚠️ Página {pno + 1} de {pdf_name} ignorada: resposta vazia da API (detecção visual).")
+                        continue
                     time.sleep(REQUEST_SLEEP_SEC)
-                    det = PlateDetectionResult.model_validate_json(resp_vis.text)
+                    raw_vis_json = getattr(resp_vis, "text", None) if resp_vis is not None else None
+                    if raw_vis_json is None or not str(raw_vis_json).strip():
+                        print(f"  ⚠️ Página {pno + 1} de {pdf_name} ignorada: resposta vazia da API (detecção visual).")
+                        continue
+                    det = PlateDetectionResult.model_validate_json(raw_vis_json)
                     if not det.page_has_whole_body_or_carapace_view or not det.boxes:
                         continue
 
