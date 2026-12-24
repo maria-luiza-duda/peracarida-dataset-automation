@@ -1,0 +1,92 @@
+name: Remediate Peracarida VLM Dataset
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Modo simulação (não grava novo checkpoint)"
+        type: boolean
+        required: false
+        default: true
+      use_gemini:
+        description: "Ativar re-extração cirúrgica via Gemini Free Tier (consome cota)"
+        type: boolean
+        required: false
+        default: false
+      max_gemini_calls:
+        description: "Orçamento máximo de chamadas Gemini nesta rodada"
+        required: false
+        default: "10"
+
+jobs:
+  remediate-dataset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Baixar checkpoint_vlm.json do Google Drive
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          python -u - <<'EOF'
+          import io, json, os
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          os.makedirs("work", exist_ok=True)
+          sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
+          root_id = os.environ["GDRIVE_PERACARIDA_FOLDER_ID"]
+          creds = service_account.Credentials.from_service_account_info(
+              sa_info, scopes=["https://www.googleapis.com/auth/drive"]
+          )
+          drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+          def find(parent, name, is_folder=False):
+              mf = "and mimeType='application/vnd.google-apps.folder'" if is_folder else ""
+              q = f"'{parent}' in parents and name='{name}' and trashed=false {mf}"
+              files = drive.files().list(q=q, fields="files(id, name)").execute(num_retries=3).get("files", [])
+              return files[0]["id"] if files else None
+
+          vlm_id = find(root_id, "_dataset_vlm", is_folder=True)
+          ckpt_id = find(vlm_id, "checkpoint_vlm.json")
+          req = drive.files().get_media(fileId=ckpt_id)
+          with io.FileIO("work/checkpoint_vlm.json", "wb") as fh:
+              dl = MediaIoBaseDownload(fh, req)
+              done = False
+              while not done:
+                  _, done = dl.next_chunk(num_retries=3)
+          print("checkpoint_vlm.json baixado com sucesso.")
+          EOF
+
+      - name: Executar validação (gera contrato de violações)
+        run: |
+          python -u validate_dataset_vlm.py --checkpoint work/checkpoint_vlm.json --output-dir validation_out
+
+      - name: Executar remediação dinâmica orientada a contrato
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          ARGS="--contract data_quality_contract.json --checkpoint work/checkpoint_vlm.json --validation-dir validation_out --output-dir remediated_out --max-gemini-calls ${{ inputs.max_gemini_calls }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ "${{ inputs.use_gemini }}" = "true" ]; then ARGS="$ARGS --use-gemini"; fi
+          python -u remediate_dataset_vlm.py $ARGS
+
+      - name: Publicar relatório e checkpoint remediado como Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remediacao-vlm-${{ github.run_number }}
+          path: remediated_out/
+          if-no-files-found: warn

@@ -1,0 +1,91 @@
+{
+  "contract_version": "1.0.0",
+  "description": "Contrato declarativo de Data Quality do Dataset Peracarida VLM. Define regras, limiares e a política dinâmica de correção automática (determinística sem custo de API primeiro; Gemini Free Tier apenas sob demanda e com orçamento máximo).",
+  "gemini_budget": {
+    "default_enabled": false,
+    "default_max_calls_per_run": 10,
+    "stop_on_429": true,
+    "retry_delays_sec": [5, 15]
+  },
+  "text_rules": {
+    "macroscopic_fields": [
+      "diagnosis_habitus",
+      "carapace_cephalon",
+      "thorax_pereon",
+      "abdomen_pleon_telson"
+    ],
+    "min_block_chars": 15,
+    "min_grounding_score_pct": 45.0,
+    "body_length_mm_range": [0.1, 500.0],
+    "valid_provenance": [
+      "holotype",
+      "paratype",
+      "allotype",
+      "lectotype",
+      "neotype",
+      "unspecified"
+    ]
+  },
+  "image_rules": {
+    "valid_labels": [
+      "lateral_body",
+      "dorsal_body",
+      "carapace_lateral",
+      "carapace_dorsal",
+      "scale_bar"
+    ],
+    "box_range": [0, 1000],
+    "min_width_px": 40,
+    "min_height_px": 25,
+    "min_area_ratio": 0.002,
+    "max_area_ratio": 0.72,
+    "min_confidence": 0.6,
+    "max_iou_overlap": 0.75,
+    "clip_edge_threshold_pct": 8.0,
+    "clip_expand_margin_units": 25,
+    "min_ink_coverage_pct": 0.3,
+    "max_ink_coverage_pct": 65.0
+  },
+  "remediation_policy": {
+    "text": {
+      "MISSING_BLOCK_DIAGNOSIS_HABITUS": { "strategy": "extract_from_pdf_then_gemini", "severity": "medium", "auto_deterministic": true },
+      "MISSING_BLOCK_CARAPACE_CEPHALON": { "strategy": "extract_from_pdf_then_gemini", "severity": "medium", "auto_deterministic": true },
+      "MISSING_BLOCK_THORAX_PEREON": { "strategy": "extract_from_pdf_then_gemini", "severity": "medium", "auto_deterministic": true },
+      "MISSING_BLOCK_ABDOMEN_PLEON_TELSON": { "strategy": "extract_from_pdf_then_gemini", "severity": "medium", "auto_deterministic": true },
+      "SHORT_BLOCK_DIAGNOSIS_HABITUS": { "strategy": "extract_from_pdf_then_gemini", "severity": "low", "auto_deterministic": true },
+      "SHORT_BLOCK_CARAPACE_CEPHALON": { "strategy": "extract_from_pdf_then_gemini", "severity": "low", "auto_deterministic": true },
+      "SHORT_BLOCK_THORAX_PEREON": { "strategy": "extract_from_pdf_then_gemini", "severity": "low", "auto_deterministic": true },
+      "SHORT_BLOCK_ABDOMEN_PLEON_TELSON": { "strategy": "extract_from_pdf_then_gemini", "severity": "low", "auto_deterministic": true },
+      "MISSING_BODY_LENGTH": { "strategy": "regex_length_from_pdf", "severity": "low", "auto_deterministic": true },
+      "IMPLAUSIBLE_BODY_LENGTH": { "strategy": "nullify_implausible_length", "severity": "high", "auto_deterministic": true },
+      "LENGTH_NOT_FOUND_IN_PDF": { "strategy": "regex_length_from_pdf", "severity": "medium", "auto_deterministic": true },
+      "PROVENANCE_NOT_FOUND_IN_PDF": { "strategy": "infer_provenance_from_pdf", "severity": "medium", "auto_deterministic": true },
+      "POSSIBLE_APPENDIX_NOISE": { "strategy": "strip_appendix_sentences", "severity": "low", "auto_deterministic": true },
+      "LOW_GROUNDING_DIAGNOSIS_HABITUS": { "strategy": "gemini_reextract_text", "severity": "high", "auto_deterministic": false },
+      "LOW_GROUNDING_CARAPACE_CEPHALON": { "strategy": "gemini_reextract_text", "severity": "high", "auto_deterministic": false },
+      "LOW_GROUNDING_THORAX_PEREON": { "strategy": "gemini_reextract_text", "severity": "high", "auto_deterministic": false },
+      "LOW_GROUNDING_ABDOMEN_PLEON_TELSON": { "strategy": "gemini_reextract_text", "severity": "high", "auto_deterministic": false },
+      "SPECIES_NOT_IN_PDF": { "strategy": "quarantine_for_review", "severity": "high", "auto_deterministic": true },
+      "LLM_FLAGGED_UNFAITHFUL": { "strategy": "gemini_reextract_text", "severity": "high", "auto_deterministic": false },
+      "LLM_FLAGGED_INCOMPLETE": { "strategy": "gemini_reextract_text", "severity": "medium", "auto_deterministic": false }
+    },
+    "image": {
+      "DUPLICATE_OR_OVERLAPPING_BOX": { "strategy": "dedup_keep_best_box", "severity": "medium", "auto_deterministic": true },
+      "BOX_OUT_OF_RANGE": { "strategy": "clamp_box_to_range", "severity": "high", "auto_deterministic": true },
+      "CLIPPED_TOP": { "strategy": "expand_box_and_recrop", "severity": "medium", "auto_deterministic": true },
+      "CLIPPED_BOTTOM": { "strategy": "expand_box_and_recrop", "severity": "medium", "auto_deterministic": true },
+      "CLIPPED_LEFT": { "strategy": "expand_box_and_recrop", "severity": "medium", "auto_deterministic": true },
+      "CLIPPED_RIGHT": { "strategy": "expand_box_and_recrop", "severity": "medium", "auto_deterministic": true },
+      "INVALID_LABEL": { "strategy": "normalize_label", "severity": "high", "auto_deterministic": true },
+      "MISSING_SPECIES_NAME": { "strategy": "infer_species_from_same_page", "severity": "low", "auto_deterministic": true },
+      "INVALID_BOX_2D": { "strategy": "quarantine_for_review", "severity": "high", "auto_deterministic": true },
+      "BLANK_OR_EMPTY_CROP": { "strategy": "quarantine_for_review", "severity": "high", "auto_deterministic": true },
+      "CORRUPTED_IMAGE_FILE": { "strategy": "quarantine_for_review", "severity": "high", "auto_deterministic": true },
+      "POSSIBLE_FULL_PLATE_CROP": { "strategy": "gemini_redetect_plate", "severity": "medium", "auto_deterministic": false },
+      "TINY_CROP_AREA": { "strategy": "quarantine_for_review", "severity": "medium", "auto_deterministic": true },
+      "LOW_MODEL_CONFIDENCE": { "strategy": "flag_manual_review", "severity": "low", "auto_deterministic": false },
+      "VLM_FLAGGED_CROP_ISSUE": { "strategy": "gemini_redetect_plate", "severity": "high", "auto_deterministic": false },
+      "VLM_LABEL_MISMATCH": { "strategy": "apply_vlm_suggested_label", "severity": "medium", "auto_deterministic": true }
+    }
+  }
+}
