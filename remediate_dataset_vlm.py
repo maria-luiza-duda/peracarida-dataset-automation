@@ -215,6 +215,20 @@ def render_remediation_summary(
             "",
         ])
 
+    quar_actions = [a for a in actions if a.get("status") == "QUARANTINED"]
+    if quar_actions:
+        quar_by_flag = Counter((a.get("domain", ""), a.get("flag", "")) for a in quar_actions)
+        lines.extend([
+            "### Detalhamento de Quarentena (`QUARANTINED`)",
+            "",
+            "| Domínio | Flag | Quantidade |",
+            "| :--- | :--- | ---: |",
+        ])
+        for (domain, flag), cnt in quar_by_flag.most_common():
+            lines.append(f"| `{domain}` | `{flag}` | {cnt} |")
+        lines.append(f"| **Total** | — | **{len(quar_actions)}** |")
+        lines.append("")
+
     lines.extend([
         "## 3. Arquivos Gerados",
         "",
