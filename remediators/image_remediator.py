@@ -138,6 +138,7 @@ def remediate_image_records(
     contract: Dict[str, Any],
     pdf_sha_to_path: Optional[Dict[str, Path]] = None,
     recrop_out_dir: Optional[Path] = None,
+    desc_records: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Set[int]]:
     """Aplica correções dinâmicas em ``img_records`` com base nas violações do contrato."""
     rules = contract.get("image_rules", {})
@@ -161,7 +162,7 @@ def remediate_image_records(
         if s_label:
             vlm_label_by_file[fname] = s_label
 
-    # Mapa de espécies únicas por (pdf_sha256, page_number) para inferência segura
+    # Mapa de espécies únicas por (pdf_sha256, page_number) e por pdf_sha256 (desc_records)
     species_by_page: Dict[Tuple[str, int], Set[str]] = defaultdict(set)
     for rec in img_records:
         sha = _clean_str(rec.get("pdf_sha256"))
@@ -169,6 +170,14 @@ def remediate_image_records(
         sp = _clean_str(rec.get("species_name"))
         if sha and pno and sp:
             species_by_page[(sha, pno)].add(sp)
+
+    species_by_pdf_desc: Dict[str, Set[str]] = defaultdict(set)
+    if desc_records:
+        for rec in desc_records:
+            sha = _clean_str(rec.get("pdf_sha256"))
+            sp = _clean_str(rec.get("species_name"))
+            if sha and sp:
+                species_by_pdf_desc[sha].add(sp)
 
     # Deduplicação determinística de caixas sobrepostas (mantém maior confiança)
     quarantined_indices: Set[int] = set()
@@ -319,6 +328,7 @@ def remediate_image_records(
 
             elif strategy == "infer_species_from_same_page":
                 page_species = species_by_page.get((sha, pno), set())
+                pdf_species = species_by_pdf_desc.get(sha, set())
                 if len(page_species) == 1:
                     inferred = next(iter(page_species))
                     rec["species_name"] = inferred
@@ -326,11 +336,35 @@ def remediate_image_records(
                         "domain": "image",
                         "item_id": fname,
                         "flag": flag,
-                        "strategy": strategy,
+                        "strategy": "infer_species_from_same_page",
                         "source": "deterministic",
                         "status": "APPLIED",
                         "before": "",
                         "after": inferred,
+                    })
+                elif len(pdf_species) == 1:
+                    inferred = next(iter(pdf_species))
+                    rec["species_name"] = inferred
+                    actions.append({
+                        "domain": "image",
+                        "item_id": fname,
+                        "flag": flag,
+                        "strategy": "infer_species_from_same_pdf",
+                        "source": "deterministic",
+                        "status": "APPLIED",
+                        "before": "",
+                        "after": inferred,
+                    })
+                else:
+                    actions.append({
+                        "domain": "image",
+                        "item_id": fname,
+                        "flag": flag,
+                        "strategy": strategy,
+                        "source": "none",
+                        "status": "NEEDS_GEMINI_OR_PDF",
+                        "before": "",
+                        "after": "",
                     })
 
             elif strategy == "quarantine_for_review":

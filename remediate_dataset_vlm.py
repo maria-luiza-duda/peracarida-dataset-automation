@@ -202,6 +202,19 @@ def render_remediation_summary(
             lines.append(f"| `{flag}` | {cnt} |")
         lines.append("")
 
+    len_actions = [a for a in actions if a.get("flag") == "MISSING_BODY_LENGTH"]
+    if len_actions:
+        len_applied = sum(1 for a in len_actions if a.get("status") == "APPLIED")
+        len_skipped = sum(1 for a in len_actions if a.get("status") == "SKIPPED_NO_MATCH")
+        lines.extend([
+            "### Detalhamento `MISSING_BODY_LENGTH`",
+            "",
+            f"- **Total avaliado:** {len(len_actions)}",
+            f"- **`APPLIED` (resgatado deterministicamente):** {len_applied}",
+            f"- **`SKIPPED_NO_MATCH` (sem medida `mm` encontrada no texto disponível):** {len_skipped}",
+            "",
+        ])
+
     lines.extend([
         "## 3. Arquivos Gerados",
         "",
@@ -243,13 +256,21 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     img_val_rows = _read_csv_if_exists(args.validation_dir / "validation_image_report.csv")
 
     budget_cfg = contract.get("gemini_budget", {})
-    max_calls = (
-        args.max_gemini_calls
-        if args.max_gemini_calls is not None
-        else int(budget_cfg.get("default_max_calls_per_run", 10))
-    )
+    env_max_raw = os.environ.get("REMEDIATION_MAX_GEMINI_CALLS", "").strip()
+    if args.max_gemini_calls is not None:
+        max_calls = max(0, int(args.max_gemini_calls))
+    elif env_max_raw:
+        max_calls = max(0, int(env_max_raw))
+    else:
+        max_calls = max(0, int(budget_cfg.get("default_max_calls_per_run", 0)))
+
     retry_delays = budget_cfg.get("retry_delays_sec", [5, 15])
-    gemini_caller = BudgetedGeminiCaller(max_calls=max_calls, retry_delays=retry_delays) if args.use_gemini else None
+    use_gemini_active = bool(args.use_gemini and max_calls > 0)
+    gemini_caller = (
+        BudgetedGeminiCaller(max_calls=max_calls, retry_delays=retry_delays)
+        if use_gemini_active
+        else None
+    )
 
     pdf_sha_map = _build_pdf_sha_map(desc_records, args.pdf_dir)
     recrop_dir = (args.output_dir / "recrops") if (args.pdf_dir is not None and not args.dry_run) else None
@@ -268,6 +289,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         contract=contract,
         pdf_sha_to_path=pdf_sha_map,
         recrop_out_dir=recrop_dir,
+        desc_records=desc_records,
     )
 
     all_actions = [*text_actions, *img_actions]

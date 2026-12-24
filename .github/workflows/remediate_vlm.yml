@@ -14,9 +14,9 @@ on:
         required: false
         default: false
       max_gemini_calls:
-        description: "Orçamento máximo de chamadas Gemini nesta rodada"
+        description: "Orçamento máximo de chamadas Gemini nesta rodada (0 = não consome cota)"
         required: false
-        default: "10"
+        default: "0"
 
 jobs:
   remediate-dataset:
@@ -77,10 +77,11 @@ jobs:
       - name: Executar remediação dinâmica orientada a contrato
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REMEDIATION_MAX_GEMINI_CALLS: ${{ inputs.max_gemini_calls || '0' }}
         run: |
-          ARGS="--contract data_quality_contract.json --checkpoint work/checkpoint_vlm.json --validation-dir validation_out --output-dir remediated_out --max-gemini-calls ${{ inputs.max_gemini_calls }}"
+          ARGS="--contract data_quality_contract.json --checkpoint work/checkpoint_vlm.json --validation-dir validation_out --output-dir remediated_out --max-gemini-calls ${REMEDIATION_MAX_GEMINI_CALLS}"
           if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
-          if [ "${{ inputs.use_gemini }}" = "true" ]; then ARGS="$ARGS --use-gemini"; fi
+          if [ "${{ inputs.use_gemini }}" = "true" ] && [ "${REMEDIATION_MAX_GEMINI_CALLS}" -gt 0 ]; then ARGS="$ARGS --use-gemini"; fi
           python -u remediate_dataset_vlm.py $ARGS
 
       - name: Publicar relatório e checkpoint remediado como Artifact

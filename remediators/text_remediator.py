@@ -57,9 +57,21 @@ _PROVENANCE_REGEX: Dict[str, str] = {
     "neotype": r"\b(neotype|neótipo|neotipo|neotypus)\b",
 }
 
+_LENGTH_VALUE = r"(\d+(?:[.,]\d+)?)(?:\s*(?:[–\-−]|to|a)\s*(\d+(?:[.,]\d+)?))?\s*mm\b"
+
 _LENGTH_PATTERNS: Tuple[str, ...] = (
-    r"(?:body\s+length|total\s+length|\bTL\b|\bBL\b|length)\s*(?:about|ca\.?|of|=|:)?\s*(\d+(?:[.,]\d+)?)\s*mm\b",
-    r"\bholotype[^.\n]{0,60}?(\d+(?:[.,]\d+)?)\s*mm\b",
+    rf"(?:total\s+length|body\s+length|length\s+of\s+(?:the\s+)?body|\bTL\b|\bBL\b)\s*(?:about|ca\.?|approx\.?|of|=|:|is)?\s*{_LENGTH_VALUE}",
+    rf"\blength\s*(?:about|ca\.?|approx\.?|of|=|:)\s*{_LENGTH_VALUE}",
+    rf"\b(?:holotype|paratype|male|female|specimens?|adult|adults|size|up\s+to)\b[^.\n]{{0,45}}?{_LENGTH_VALUE}",
+)
+
+_FALLBACK_RECORD_TEXT_FIELDS: Tuple[str, ...] = (
+    "diagnosis_habitus",
+    "carapace_cephalon",
+    "thorax_pereon",
+    "abdomen_pleon_telson",
+    "notes_multimodal_or_editorial",
+    "geometric_cues_3d",
 )
 
 _APPENDIX_SENTENCE_RE = re.compile(
@@ -121,16 +133,44 @@ def _extract_pdf_text(pdf_path: Path, max_chars: int = 100000) -> str:
     return "".join(chunks)
 
 
-def _rescue_length_from_pdf(pdf_text: str, length_range: Tuple[float, float]) -> Optional[float]:
+def _rescue_length_from_text(text: str, length_range: Tuple[float, float]) -> Tuple[Optional[float], str]:
+    """Busca comprimento corporal em mm (valor simples ou intervalo) e retorna (valor, trecho)."""
+    if not text:
+        return None, ""
     lo, hi = length_range
     for pat in _LENGTH_PATTERNS:
-        m = re.search(pat, pdf_text, re.I)
+        m = re.search(pat, text, re.I)
         if not m:
             continue
-        val = _clean_float(m.group(1))
-        if val is not None and lo <= val <= hi:
-            return val
-    return None
+        v1 = _clean_float(m.group(1))
+        v2 = _clean_float(m.group(2)) if m.lastindex and m.lastindex >= 2 else None
+        if v1 is None:
+            continue
+        if v2 is not None:
+            candidate = round((v1 + v2) / 2.0, 2)
+        else:
+            candidate = v1
+        if lo <= candidate <= hi:
+            return candidate, m.group(0).strip()
+    return None, ""
+
+
+def _rescue_length_from_record_or_pdf(
+    rec: Dict[str, Any],
+    pdf_text: str,
+    length_range: Tuple[float, float],
+) -> Tuple[Optional[float], str, str]:
+    """Tenta resgatar body_length_mm no PDF e depois nos campos textuais do próprio registro."""
+    if pdf_text:
+        val, raw = _rescue_length_from_text(pdf_text, length_range)
+        if val is not None:
+            return val, raw, "pdf"
+    rec_blob = "\n".join(_clean_str(rec.get(k)) for k in _FALLBACK_RECORD_TEXT_FIELDS if _clean_str(rec.get(k)))
+    if rec_blob:
+        val, raw = _rescue_length_from_text(rec_blob, length_range)
+        if val is not None:
+            return val, raw, "record_text"
+    return None, "", ""
 
 
 def _rescue_section_from_pdf(pdf_text: str, field: str) -> str:
@@ -262,22 +302,23 @@ def remediate_text_records(
                 })
 
             elif strategy == "regex_length_from_pdf":
-                if pdf_text:
-                    rescued = _rescue_length_from_pdf(pdf_text, (float(lo), float(hi)))
-                    if rescued is not None:
-                        old_val = rec.get("body_length_mm")
-                        rec["body_length_mm"] = rescued
-                        actions.append({
-                            "domain": "text",
-                            "item_id": species_label,
-                            "flag": flag,
-                            "strategy": strategy,
-                            "source": "deterministic",
-                            "status": "APPLIED",
-                            "before": str(old_val),
-                            "after": str(rescued),
-                        })
-                        continue
+                rescued, raw_match, origin = _rescue_length_from_record_or_pdf(
+                    rec, pdf_text, (float(lo), float(hi))
+                )
+                if rescued is not None:
+                    old_val = rec.get("body_length_mm")
+                    rec["body_length_mm"] = rescued
+                    actions.append({
+                        "domain": "text",
+                        "item_id": species_label,
+                        "flag": flag,
+                        "strategy": f"{strategy}:{origin}",
+                        "source": "deterministic",
+                        "status": "APPLIED",
+                        "before": str(old_val),
+                        "after": f"{rescued} ({raw_match[:60]})",
+                    })
+                    continue
                 actions.append({
                     "domain": "text",
                     "item_id": species_label,

@@ -1,9 +1,9 @@
 {
-  "contract_version": "1.0.0",
+  "contract_version": "1.1.0",
   "description": "Contrato declarativo de Data Quality do Dataset Peracarida VLM. Define regras, limiares e a política dinâmica de correção automática (determinística sem custo de API primeiro; Gemini Free Tier apenas sob demanda e com orçamento máximo).",
   "gemini_budget": {
     "default_enabled": false,
-    "default_max_calls_per_run": 10,
+    "default_max_calls_per_run": 0,
     "stop_on_429": true,
     "retry_delays_sec": [5, 15]
   },
