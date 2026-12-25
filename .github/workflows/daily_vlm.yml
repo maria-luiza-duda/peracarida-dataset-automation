@@ -25,7 +25,7 @@ jobs:
           python-version: "3.11"
 
       - name: Instalar dependências
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt huggingface_hub
 
       - name: Executar lote diário VLM (Free Tier)
         env:
@@ -42,3 +42,9 @@ jobs:
           name: recortes-vlm-${{ github.run_number }}
           path: work/imgs/
           if-no-files-found: ignore
+
+      - name: Publish dataset to Hugging Face
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -u publish_to_hf.py
