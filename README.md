@@ -58,3 +58,16 @@ python3 scripts/bootstrap_github_project.py
 ```
 
 Consulte `--dry-run` para inspecionar o plano antes de aplicar.
+
+## Related Work & Rapid Review
+
+A documentação completa do dataset (escopo, esquemas Pydantic, trava de proveniência, protocolo Golden Set, auditoria técnica preliminar de 24/12/2026 e licenciamento) está em [`DATASET_CARD.md`](DATASET_CARD.md).
+
+Contagens brutas da busca nos 3 eixos temáticos (**E1:** extração PDF→dados; **E2:** segmentação de pranchas e datasets multimodais; **E3:** qualidade, Golden Sets e proveniência):
+
+| Base | E1 | E2 | E3 |
+| :--- | ---: | ---: | ---: |
+| **Scopus** | 15 | 17 | 14 |
+| **IEEE Xplore** | 9 | 0 | 6 |
+| **Web of Science** | 8 | 12 | 15 |
+| **ACM Digital Library** | 2 | 0 | 1 |
