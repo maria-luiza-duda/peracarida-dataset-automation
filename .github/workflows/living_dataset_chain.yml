@@ -1,0 +1,178 @@
+name: Living Dataset Chain (Discovery -> Audit -> Remediate)
+
+# Esqueleto de arquitetura encadeada (Stages 1 -> 3 -> 4) sem interferir no
+# daily_vlm.yml atual (Stage 2), que segue processando normalmente os 523 PDFs.
+#
+# - Enquanto houver extração pendente, o Estágio 4 roda em DRY-RUN com
+#   REMEDIATION_MAX_GEMINI_CALLS=0 (zero consumo da cota gratuita do Gemini).
+# - O grupo de concurrency impede duas execuções simultâneas no mesmo
+#   checkpoint_vlm.json.
+
+on:
+  schedule:
+    # Semanal aos domingos às 12:00 UTC (afastado do lote diário das 09:00 UTC).
+    # Para periodicidade mensal, troque por: "0 12 1 * *"
+    - cron: "0 12 * * 0"
+  workflow_run:
+    workflows: ["Daily Peracarida VLM Batch"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_discovery:
+        description: "Executar Estágio 1 (descoberta Crossref + re-checagem OA)"
+        type: boolean
+        required: false
+        default: false
+      max_recheck:
+        description: "Máximo de artigos re-checados no Unpaywall"
+        required: false
+        default: "20"
+      dry_run:
+        description: "Executar Estágio 4 (remediação) em modo DRY-RUN"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: peracarida-vlm-checkpoint
+  cancel-in-progress: false
+
+jobs:
+  stage-1-discovery:
+    name: Estágio 1 — Descoberta & Monitoramento
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Roda apenas em schedule ou quando explicitamente solicitado no dispatch
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_discovery == true)
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Executar monitoramento (DOI/SHA-256 dedup, sem alterar índices)
+        env:
+          UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}
+        run: |
+          MAX_RECHECK="${{ inputs.max_recheck || '20' }}"
+          python -u discover_new_papers.py \
+            --catalog acquisition_catalog.csv \
+            --master-index master_index.csv \
+            --output-dir discovery_out \
+            --recheck-oa \
+            --max-recheck "${MAX_RECHECK}" \
+            --discover-new \
+            --dry-run
+
+      - name: Publicar relatório de descoberta
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: living-discovery-${{ github.run_number }}
+          path: discovery_out/
+          if-no-files-found: warn
+
+  stage-3-and-4-audit-remediate:
+    name: Estágios 3 & 4 — Auditoria + Remediação (0 cota Gemini)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [stage-1-discovery]
+    if: >
+      always() &&
+      (
+        github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_run' &&
+         (github.event.workflow_run.conclusion == 'success' ||
+          github.event.workflow_run.conclusion == 'skipped'))
+      )
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Baixar checkpoint_vlm.json e master_index.csv do Google Drive
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          python -u - <<'EOF'
+          import io, json, os
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          os.makedirs("work", exist_ok=True)
+          sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
+          root_id = os.environ["GDRIVE_PERACARIDA_FOLDER_ID"]
+          creds = service_account.Credentials.from_service_account_info(
+              sa_info, scopes=["https://www.googleapis.com/auth/drive"]
+          )
+          drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+          def find(parent, name, is_folder=False):
+              mf = "and mimeType='application/vnd.google-apps.folder'" if is_folder else ""
+              q = f"'{parent}' in parents and name='{name}' and trashed=false {mf}"
+              files = drive.files().list(q=q, fields="files(id, name)").execute(num_retries=3).get("files", [])
+              return files[0]["id"] if files else None
+
+          def download(file_id, out_path):
+              req = drive.files().get_media(fileId=file_id)
+              with io.FileIO(out_path, "wb") as fh:
+                  dl = MediaIoBaseDownload(fh, req)
+                  done = False
+                  while not done:
+                      _, done = dl.next_chunk(num_retries=3)
+
+          pipe_id = find(root_id, "_pipeline", is_folder=True)
+          vlm_id = find(root_id, "_dataset_vlm", is_folder=True)
+          download(find(pipe_id, "master_index.csv"), "work/master_index.csv")
+          download(find(vlm_id, "checkpoint_vlm.json"), "work/checkpoint_vlm.json")
+          print("checkpoint_vlm.json e master_index.csv baixados com sucesso.")
+          EOF
+
+      - name: Estágio 3 — Auditoria e Validação offline (0 chamadas Gemini)
+        run: |
+          python -u audit_dataset_vlm.py \
+            --checkpoint work/checkpoint_vlm.json \
+            --master-index work/master_index.csv \
+            --output validation_out/audit_report.md
+          python -u validate_dataset_vlm.py \
+            --checkpoint work/checkpoint_vlm.json \
+            --output-dir validation_out
+
+      - name: Estágio 4 — Remediação por contrato v1.1.0 (0 chamadas Gemini)
+        env:
+          REMEDIATION_MAX_GEMINI_CALLS: "0"
+        run: |
+          DRY_RUN_FLAG="--dry-run"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "false" ]; then
+            DRY_RUN_FLAG=""
+          fi
+          python -u remediate_dataset_vlm.py \
+            --contract data_quality_contract.json \
+            --checkpoint work/checkpoint_vlm.json \
+            --validation-dir validation_out \
+            --output-dir remediated_out \
+            --max-gemini-calls 0 \
+            ${DRY_RUN_FLAG}
+
+      - name: Publicar relatórios de auditoria e remediação
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: living-chain-reports-${{ github.run_number }}
+          path: |
+            validation_out/
+            remediated_out/
+          if-no-files-found: warn
