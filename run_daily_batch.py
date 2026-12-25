@@ -14,12 +14,13 @@ from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
 # CONFIGURAÇÕES
 # ==============================================================================
 GEMINI_MODEL = "gemini-3.1-flash-lite"
-MAX_PDFS_PER_DAY = 30
+MAX_PDFS_PER_DAY = int(os.environ.get("BATCH_SIZE", "").strip() or "45")
+CHECKPOINT_SAVE_EVERY = 5
 REQUEST_SLEEP_SEC = 5.5
 DETECT_DPI = 140
 CROP_DPI = 300
 MAX_PLATES = 10
-GEMINI_RETRY_DELAYS = (5, 15)
+GEMINI_RETRY_DELAYS = (5, 10)
 
 SINGLE_SPECIMEN_TYPES = {"holotype", "lectotype", "neotype", "allotype"}
 TAXONOMIC_STOPWORDS = {"sp", "nov", "spp", "aff", "cf", "gen", "et", "comb", "stat", "n", "indet", "gr"}
@@ -150,7 +151,7 @@ def call_gemini_with_retry(
     retry_delays=GEMINI_RETRY_DELAYS,
     client=None,
 ):
-    """Executa generate_content com retry progressivo (5s, 15s) para 503/rede e parada imediata em 429."""
+    """Executa generate_content com retry progressivo (5s, 10s) para 503/rede e parada imediata em 429."""
     active_client = client or gemini_client
     if active_client is None:
         raise RuntimeError("Cliente Gemini não inicializado.")
@@ -565,8 +566,12 @@ def main():
             ckpt = json.load(f)
 
     done_set = set(ckpt["done_sha"])
-    pending = df_index[~df_index["sha256"].astype(str).isin(done_set)].head(MAX_PDFS_PER_DAY)
-    print(f"🚀 Lote diário: até {len(pending)} PDFs (concluídos antes: {len(done_set)}/{len(df_index)})")
+    batch_size = max(1, int(os.environ.get("BATCH_SIZE", "").strip() or MAX_PDFS_PER_DAY))
+    pending = df_index[~df_index["sha256"].astype(str).isin(done_set)].head(batch_size)
+    print(f"🚀 Lote diário: até {len(pending)} PDFs (BATCH_SIZE={batch_size} | concluídos antes: {len(done_set)}/{len(df_index)})")
+
+    completed_this_run = 0
+    unsaved_completed = 0
 
     if pending.empty:
         print("🎉 Todos os PDFs já foram processados! Atualizando saídas consolidadas...")
@@ -736,10 +741,16 @@ def main():
                 ckpt["desc_records"].extend(pdf_desc_records)
                 ckpt["img_records"].extend(pdf_img_records)
                 ckpt["done_sha"].append(sha)
-                with open("work/checkpoint_vlm.json", "w", encoding="utf-8") as f:
-                    json.dump(ckpt, f, ensure_ascii=False)
-                upload_or_update(vlm_id, "checkpoint_vlm.json", "work/checkpoint_vlm.json", "application/json")
+                completed_this_run += 1
+                unsaved_completed += 1
                 pdf_succeeded = True
+
+                if unsaved_completed >= CHECKPOINT_SAVE_EVERY:
+                    with open("work/checkpoint_vlm.json", "w", encoding="utf-8") as f:
+                        json.dump(ckpt, f, ensure_ascii=False)
+                    upload_or_update(vlm_id, "checkpoint_vlm.json", "work/checkpoint_vlm.json", "application/json")
+                    print(f"  💾 Checkpoint incremental salvo no Drive ({completed_this_run} PDFs neste lote).")
+                    unsaved_completed = 0
 
             except GeminiQuotaExhaustedError as e:
                 print(f"  ⚠️ Cota atingida em {pdf_name}: {str(e)[:140]}")
@@ -756,6 +767,12 @@ def main():
                     for png_path in pdf_local_pngs:
                         if os.path.exists(png_path):
                             os.remove(png_path)
+
+        if unsaved_completed > 0:
+            with open("work/checkpoint_vlm.json", "w", encoding="utf-8") as f:
+                json.dump(ckpt, f, ensure_ascii=False)
+            upload_or_update(vlm_id, "checkpoint_vlm.json", "work/checkpoint_vlm.json", "application/json")
+            print(f"  💾 Checkpoint final do lote salvo no Drive (+{unsaved_completed} PDFs | total no lote: {completed_this_run}).")
 
     # Atualiza CSVs de saída no Drive
     desc_columns = [
