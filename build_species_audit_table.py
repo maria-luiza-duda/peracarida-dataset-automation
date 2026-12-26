@@ -53,6 +53,14 @@ MACROSCOPIC_FIELDS: Tuple[str, ...] = (
     "abdomen_pleon_telson",
 )
 
+CANONICAL_VIEW_BY_ORDER: Dict[str, str] = {
+    "Amphipoda": "lateral",
+    "Isopoda": "dorsal",
+    "Tanaidacea": "dorsal",
+    "Cumacea": "lateral_or_dorsal",
+    "Mysida": "lateral_or_dorsal",
+}
+
 OUTPUT_COLUMNS: Tuple[str, ...] = (
     "order",
     "genus",
@@ -63,6 +71,10 @@ OUTPUT_COLUMNS: Tuple[str, ...] = (
     "has_lateral_img",
     "has_dorsal_img",
     "has_body_description",
+    "canonical_view_required",
+    "canonical_view_present",
+    "completeness_tier",
+    "missing_reason",
     "binding_perfect",
     "missing_summary",
     "provenance_guard_status",
@@ -166,6 +178,44 @@ def _classify_missing(has_lat: bool, has_dor: bool, has_desc: bool) -> str:
     return "FALTA_TEXTO"
 
 
+def _get_canonical_view_required(order: str) -> str:
+    return CANONICAL_VIEW_BY_ORDER.get(order, "lateral_or_dorsal")
+
+
+def _is_canonical_present(canonical_req: str, has_lat: bool, has_dor: bool) -> bool:
+    if canonical_req == "lateral":
+        return has_lat
+    if canonical_req == "dorsal":
+        return has_dor
+    return has_lat or has_dor
+
+
+def _classify_tier(has_lat: bool, has_dor: bool, has_desc: bool, canonical_present: bool) -> str:
+    if has_lat and has_dor and has_desc:
+        return "TIER_1_GOLD_DUAL_VIEW"
+    if canonical_present and has_desc:
+        return "TIER_2_SILVER_CANONICAL"
+    return "TIER_3_BRONZE_INCOMPLETE"
+
+
+def _classify_missing_reason(
+    tier: str,
+    canonical_present: bool,
+    has_desc: bool,
+    lost_lat: bool,
+    lost_dor: bool,
+) -> str:
+    if tier == "TIER_1_GOLD_DUAL_VIEW":
+        return "OK"
+    if not canonical_present and not has_desc:
+        return "MISSING_CANONICAL_AND_TEXT"
+    if canonical_present and not has_desc:
+        return "MISSING_TEXT"
+    if lost_lat or lost_dor:
+        return "CANDIDATE_EXTRACTION_LOSS"
+    return "LIKELY_LITERATURE_ABSENCE"
+
+
 def _has_body_desc(row: Dict[str, Any], fallback_desc: Optional[Dict[str, str]]) -> bool:
     filled = 0
     for field in MACROSCOPIC_FIELDS:
@@ -244,7 +294,13 @@ def build_audit_tables(
         had_dor = bool(raw_dor)
         has_lat = bool(clean_lat)
         has_dor = bool(clean_dor)
+        lost_lat = had_lat and not has_lat
+        lost_dor = had_dor and not has_dor
         has_desc = _has_body_desc(br, desc_meta)
+        canonical_req = _get_canonical_view_required(order)
+        canonical_present = _is_canonical_present(canonical_req, has_lat, has_dor)
+        tier = _classify_tier(has_lat, has_dor, has_desc, canonical_present)
+        missing_reason = _classify_missing_reason(tier, canonical_present, has_desc, lost_lat, lost_dor)
         perfect = has_lat and has_dor and has_desc
         missing = _classify_missing(has_lat, has_dor, has_desc)
         prov_status = _clean_str(br.get("provenance_guard_status")) or "CHECK_SPECIMEN_MIX"
@@ -259,6 +315,10 @@ def build_audit_tables(
             "has_lateral_img": "SIM" if has_lat else "NÃO",
             "has_dorsal_img": "SIM" if has_dor else "NÃO",
             "has_body_description": "SIM" if has_desc else "NÃO",
+            "canonical_view_required": canonical_req,
+            "canonical_view_present": "SIM" if canonical_present else "NÃO",
+            "completeness_tier": tier,
+            "missing_reason": missing_reason,
             "binding_perfect": "SIM" if perfect else "NÃO",
             "missing_summary": missing,
             "provenance_guard_status": prov_status,
@@ -266,6 +326,8 @@ def build_audit_tables(
 
         c = stats_by_order[order]
         c["total"] += 1
+        c[tier] += 1
+        c[f"reason_{missing_reason}"] += 1
         if perfect:
             c["perfect"] += 1
         if not has_lat:
@@ -274,15 +336,18 @@ def build_audit_tables(
             c["missing_dor"] += 1
         if not has_desc:
             c["missing_desc"] += 1
-        if had_lat and not has_lat:
+        if lost_lat:
             c["lost_lat_cleaning"] += 1
-        if had_dor and not has_dor:
+        if lost_dor:
             c["lost_dor_cleaning"] += 1
-        if (had_lat and not has_lat) or (had_dor and not has_dor):
+        if lost_lat or lost_dor:
             c["lost_any_img_cleaning"] += 1
         if prov_status == "SAFE_SINGLE_TYPE":
             c["safe_single_type"] += 1
         missing_counter[missing] += 1
+
+    tier_counter = Counter(r["completeness_tier"] for r in audit_rows)
+    reason_counter = Counter(r["missing_reason"] for r in audit_rows)
 
     audit_rows.sort(
         key=lambda r: (r["order"].lower(), r["genus"].lower(), r["species_name"].lower())
@@ -293,6 +358,8 @@ def build_audit_tables(
         "total_species": len(audit_rows),
         "stats_by_order": stats_by_order,
         "missing_counter": missing_counter,
+        "tier_counter": tier_counter,
+        "reason_counter": reason_counter,
     }
     return audit_rows, summary
 
@@ -300,6 +367,8 @@ def build_audit_tables(
 def render_summary_markdown(summary: Dict[str, Any]) -> str:
     stats_by_order: Dict[str, Counter[str]] = summary["stats_by_order"]
     missing_counter: Counter[str] = summary["missing_counter"]
+    tier_counter: Counter[str] = summary.get("tier_counter", Counter())
+    reason_counter: Counter[str] = summary.get("reason_counter", Counter())
 
     ordered_keys = [o for o in TARGET_ORDERS if o in stats_by_order]
     for o in sorted(stats_by_order.keys()):
@@ -308,37 +377,64 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
 
     tot: Counter[str] = Counter()
     lines = [
-        "# Resumo de Completude por Espécie (Pós-Limpeza Visual)",
+        "# Resumo de Completude por Espécie (3 Tiers Sensíveis ao Táxon)",
         "",
         f"- **Gerado em:** `{summary['generated_utc']}`",
         f"- **PNGs desconsiderados (quarentena / `visual_gate`):** **{summary['blocked_png_count']}**",
         f"- **Total de espécies no binding:** **{summary['total_species']}**",
+        "- **Vistas canônicas por ordem:** `Amphipoda`: `lateral` | `Isopoda`: `dorsal` | `Tanaidacea`: `dorsal` | `Cumacea`: `lateral_or_dorsal` | `Mysida`: `lateral_or_dorsal`.",
         "- **Critério `has_body_description = SIM`:** pelo menos 3 dos 4 blocos macroscópicos preenchidos.",
         "",
-        "## 1. Resumo por Ordem",
+        "## 1. Resumo por Ordem (3 Tiers)",
         "",
-        "| Ordem | Espécies | `binding_perfect = SIM` | Perderam Lateral na Limpeza | Perderam Dorsal na Limpeza | Sem Lateral | Sem Dorsal | Sem Texto | `SAFE_SINGLE_TYPE` |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Ordem | Total | `TIER_1_GOLD_DUAL_VIEW` | `TIER_2_SILVER_CANONICAL` | `TIER_3_BRONZE_INCOMPLETE` | `binding_perfect` (histórico) | `CANDIDATE_EXTRACTION_LOSS` | `LIKELY_LITERATURE_ABSENCE` |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for order in ordered_keys:
         c = stats_by_order[order]
         tot += c
-        pct = (c["perfect"] / c["total"] * 100.0) if c["total"] > 0 else 0.0
+        t1 = c["TIER_1_GOLD_DUAL_VIEW"]
+        t2 = c["TIER_2_SILVER_CANONICAL"]
+        t3 = c["TIER_3_BRONZE_INCOMPLETE"]
+        bp = c["perfect"]
+        cand_loss = c["reason_CANDIDATE_EXTRACTION_LOSS"]
+        lit_abs = c["reason_LIKELY_LITERATURE_ABSENCE"]
+        pct = (bp / c["total"] * 100.0) if c["total"] > 0 else 0.0
         lines.append(
-            f"| {order} | {c['total']} | {c['perfect']} ({pct:.1f}%) "
-            f"| {c['lost_lat_cleaning']} | {c['lost_dor_cleaning']} "
-            f"| {c['missing_lat']} | {c['missing_dor']} | {c['missing_desc']} | {c['safe_single_type']} |"
+            f"| {order} | {c['total']} | {t1} | {t2} | {t3} "
+            f"| {bp} ({pct:.1f}%) | {cand_loss} | {lit_abs} |"
         )
     tot_pct = (tot["perfect"] / tot["total"] * 100.0) if tot["total"] > 0 else 0.0
     lines.append(
-        f"| **TOTAL** | **{tot['total']}** | **{tot['perfect']} ({tot_pct:.1f}%)** "
-        f"| **{tot['lost_lat_cleaning']}** | **{tot['lost_dor_cleaning']}** "
-        f"| **{tot['missing_lat']}** | **{tot['missing_dor']}** | **{tot['missing_desc']}** | **{tot['safe_single_type']}** |"
+        f"| **TOTAL** | **{tot['total']}** | **{tot['TIER_1_GOLD_DUAL_VIEW']}** "
+        f"| **{tot['TIER_2_SILVER_CANONICAL']}** | **{tot['TIER_3_BRONZE_INCOMPLETE']}** "
+        f"| **{tot['perfect']} ({tot_pct:.1f}%)** | **{tot['reason_CANDIDATE_EXTRACTION_LOSS']}** "
+        f"| **{tot['reason_LIKELY_LITERATURE_ABSENCE']}** |"
     )
 
     lines.extend([
         "",
-        "## 2. Distribuição de Pendências (`missing_summary`)",
+        "## 2. Distribuição por Tier (`completeness_tier`)",
+        "",
+        "| Tier | Quantidade |",
+        "| :--- | ---: |",
+    ])
+    for label in ("TIER_1_GOLD_DUAL_VIEW", "TIER_2_SILVER_CANONICAL", "TIER_3_BRONZE_INCOMPLETE"):
+        lines.append(f"| `{label}` | {tier_counter.get(label, 0)} |")
+
+    lines.extend([
+        "",
+        "## 3. Motivo da Ausência (`missing_reason`)",
+        "",
+        "| Motivo | Quantidade |",
+        "| :--- | ---: |",
+    ])
+    for label, count in reason_counter.most_common():
+        lines.append(f"| `{label}` | {count} |")
+
+    lines.extend([
+        "",
+        "## 4. Distribuição de Pendências Legadas (`missing_summary`)",
         "",
         "| Categoria | Quantidade |",
         "| :--- | ---: |",
@@ -348,7 +444,7 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 3. Arquivo Detalhado",
+        "## 5. Arquivo Detalhado",
         "",
         "- `species_completeness_audit.csv` — ordenado por `order`, `genus`, `species_name` (UTF-8-SIG).",
         "",

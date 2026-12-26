@@ -1,11 +1,36 @@
 {
-  "contract_version": "1.1.0",
-  "description": "Contrato declarativo de Data Quality do Dataset Peracarida VLM. Define regras, limiares e a política dinâmica de correção automática (determinística sem custo de API primeiro; Gemini Free Tier apenas sob demanda e com orçamento máximo).",
+  "contract_version": "1.2.0",
+  "description": "Contrato declarativo de Data Quality do Dataset Peracarida VLM. Define regras, limiares, política de 3 Tiers sensíveis ao táxon e a política dinâmica de correção automática (determinística sem custo de API primeiro; Gemini Free Tier apenas sob demanda e com orçamento máximo).",
   "gemini_budget": {
     "default_enabled": false,
     "default_max_calls_per_run": 0,
     "stop_on_429": true,
     "retry_delays_sec": [5, 15]
+  },
+  "canonical_views_by_order": {
+    "Amphipoda": "lateral",
+    "Isopoda": "dorsal",
+    "Tanaidacea": "dorsal",
+    "Cumacea": "lateral_or_dorsal",
+    "Mysida": "lateral_or_dorsal"
+  },
+  "completeness_tiers": {
+    "TIER_1_GOLD_DUAL_VIEW": "Possui vista lateral + vista dorsal (limpas, fora da quarentena) + descrição corporal (pelo menos 3 dos 4 blocos macroscópicos).",
+    "TIER_2_SILVER_CANONICAL": "Possui a vista canônica exigida para a ordem (canonical_view_present == SIM) + descrição corporal, mas sem ambas as vistas.",
+    "TIER_3_BRONZE_INCOMPLETE": "Falta descrição corporal ou falta a vista canônica exigida para a ordem. Fila padrão de auto-cura."
+  },
+  "completeness_audit_fields": {
+    "canonical_view_required": "Vista canônica exigida pela ordem (lateral, dorsal ou lateral_or_dorsal).",
+    "canonical_view_present": "SIM ou NÃO considerando apenas PNGs limpos, fora de quarantine_records.json / visual_gate_report.csv.",
+    "completeness_tier": "TIER_1_GOLD_DUAL_VIEW | TIER_2_SILVER_CANONICAL | TIER_3_BRONZE_INCOMPLETE.",
+    "missing_reason": {
+      "OK": "TIER_1_GOLD_DUAL_VIEW completo (lateral + dorsal + descrição).",
+      "CANDIDATE_EXTRACTION_LOSS": "A vista faltante existia antes da limpeza e foi perdida em quarantine_records.json / visual_gate_report.csv.",
+      "LIKELY_LITERATURE_ABSENCE": "A vista faltante não existia nem antes da limpeza visual; provável convenção de ilustração da literatura.",
+      "MISSING_TEXT": "Vista canônica presente, mas falta descrição corporal.",
+      "MISSING_CANONICAL_AND_TEXT": "Faltam tanto a vista canônica quanto a descrição corporal."
+    },
+    "binding_perfect": "Métrica secundária histórica de rastreabilidade (SIM apenas se lateral + dorsal + descrição)."
   },
   "text_rules": {
     "macroscopic_fields": [

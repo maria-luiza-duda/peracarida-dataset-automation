@@ -394,7 +394,7 @@ def render_summary_md(
         "",
         f"- **Gerado em:** `{now}`",
         f"- **Modo:** `{'DRY-RUN (0 chamadas Gemini)' if dry_run else 'APLICADO'}`",
-        f"- **Espécies incompletas (`binding_perfect = NÃO`):** **{incomplete_total}**",
+        f"- **Espécies na fila de auto-cura (`TIER_3_BRONZE_INCOMPLETE` / opcionais):** **{incomplete_total}**",
         f"- **Chamadas Gemini:** **{calls_made} / {0 if dry_run else max_calls}**",
         f"- **Descrições curadas:** **{healed_descriptions_updated}**",
         f"- **Novos recortes salvos (300 DPI):** **{healed_images_added}**",
@@ -425,6 +425,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--max-gemini-calls", type=int, default=None, help="Orçamento máximo de chamadas Gemini.")
     parser.add_argument("--gemini-model", default="gemini-3.1-flash-lite", help="Modelo Gemini.")
     parser.add_argument("--dry-run", action="store_true", help="Apenas lista o que falta sem gastar cota Gemini.")
+    parser.add_argument(
+        "--include-recovery-candidates",
+        action="store_true",
+        help="Inclui também espécies TIER_2_SILVER_CANONICAL com missing_reason == CANDIDATE_EXTRACTION_LOSS.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     env_max = os.environ.get("HEAL_MAX_GEMINI_CALLS", "").strip()
@@ -437,8 +442,29 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     dry_run = bool(args.dry_run or max_calls == 0)
     audit_rows = _read_csv(args.audit_csv)
-    incomplete = [r for r in audit_rows if (r.get("binding_perfect") or "").strip().upper() == "NÃO"]
-    incomplete.sort(key=lambda r: _PRIORITY_ORDER.get((r.get("missing_summary") or "").strip(), 9))
+    incomplete: List[Dict[str, str]] = []
+    for r in audit_rows:
+        tier = (r.get("completeness_tier") or "").strip().upper()
+        reason = (r.get("missing_reason") or "").strip().upper()
+        if tier:
+            if tier == "TIER_3_BRONZE_INCOMPLETE":
+                incomplete.append(r)
+            elif (
+                args.include_recovery_candidates
+                and tier == "TIER_2_SILVER_CANONICAL"
+                and reason == "CANDIDATE_EXTRACTION_LOSS"
+            ):
+                incomplete.append(r)
+        elif (r.get("binding_perfect") or "").strip().upper() == "NÃO":
+            # Compatibilidade com CSV legado sem coluna completeness_tier
+            incomplete.append(r)
+
+    incomplete.sort(
+        key=lambda r: (
+            0 if (r.get("completeness_tier") or "").strip().upper() == "TIER_3_BRONZE_INCOMPLETE" else 1,
+            _PRIORITY_ORDER.get((r.get("missing_summary") or "").strip(), 9),
+        )
+    )
 
     ckpt = json.loads(args.checkpoint.read_text(encoding="utf-8"))
     healed_ckpt = copy.deepcopy(ckpt)
@@ -456,7 +482,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     healed_descs_updated = 0
     caller = None if dry_run else BudgetedGeminiCaller(max_calls=max_calls, model=args.gemini_model)
 
-    print(f"🩺 Auto-cura direcionada: {len(incomplete)} espécie(s) com binding_perfect=NÃO | dry_run={dry_run} | max_calls={max_calls}")
+    print(
+        f"🩺 Auto-cura direcionada: {len(incomplete)} espécie(s) na fila "
+        f"(include_recovery_candidates={args.include_recovery_candidates}) "
+        f"| dry_run={dry_run} | max_calls={max_calls}"
+    )
 
     try:
         for row in incomplete:
@@ -464,15 +494,30 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             sp_name = (row.get("species_name") or "").strip()
             pdf_file = (row.get("pdf_file") or "").strip()
             missing = (row.get("missing_summary") or "").strip()
+            tier = (row.get("completeness_tier") or "").strip().upper()
+            canon_req = (row.get("canonical_view_required") or "").strip().lower()
+            canon_present = (row.get("canonical_view_present") or "").strip().upper() == "SIM"
             need_lat = (row.get("has_lateral_img") or "").strip().upper() != "SIM"
             need_dor = (row.get("has_dorsal_img") or "").strip().upper() != "SIM"
             need_txt = (row.get("has_body_description") or "").strip().upper() != "SIM"
 
             missing_views: List[str] = []
-            if need_lat:
-                missing_views.append("lateral_body")
-            if need_dor:
-                missing_views.append("dorsal_body")
+            if tier == "TIER_3_BRONZE_INCOMPLETE" and canon_req in {"lateral", "dorsal", "lateral_or_dorsal"}:
+                if not canon_present:
+                    if canon_req == "lateral" and need_lat:
+                        missing_views.append("lateral_body")
+                    elif canon_req == "dorsal" and need_dor:
+                        missing_views.append("dorsal_body")
+                    elif canon_req == "lateral_or_dorsal":
+                        if need_lat:
+                            missing_views.append("lateral_body")
+                        if need_dor:
+                            missing_views.append("dorsal_body")
+            else:
+                if need_lat:
+                    missing_views.append("lateral_body")
+                if need_dor:
+                    missing_views.append("dorsal_body")
 
             if dry_run:
                 if need_txt:
