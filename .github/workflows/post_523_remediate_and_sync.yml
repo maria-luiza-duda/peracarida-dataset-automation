@@ -1,0 +1,246 @@
+name: Post-523 Remediate & Sync Dataset
+
+# Workflow manual único para rodar todo o pós-processamento após concluir os 523/523 PDFs.
+# NÃO executa run_daily_batch.py e mantém daily_vlm.yml e clean_and_sync_hf.yml intactos.
+#
+# Ordem exata:
+#   1. Download de checkpoint_vlm.json, master_index.csv e PDFs originais do Drive
+#   2. Limpeza visual (visual_gate_crops.py — Fase A + Fase B 4x4 Gemini opcional)
+#   3. Validação inicial contra PDFs + Remediação de texto (remediate_dataset_vlm.py)
+#   4. Auditoria final pós-remediação (audit_dataset_vlm.py + validate_dataset_vlm.py)
+#   5. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_gemini_visual:
+        description: "Ativar Fase B (--use-gemini) do visual_gate_crops.py (grades 4x4)"
+        type: boolean
+        required: false
+        default: true
+      max_visual_sheets:
+        description: "Limite de grades 4x4 auditadas na Fase B (0 = todas)"
+        required: false
+        default: "0"
+      remediation_max_gemini_calls:
+        description: "Limite de chamadas Gemini na remediação de texto (0 = só determinístico)"
+        required: false
+        default: "100"
+      sync_limit:
+        description: "Limite de PNGs limpos enviados ao Hugging Face (0 = todos)"
+        required: false
+        default: "0"
+
+concurrency:
+  group: peracarida-dataset-write
+  cancel-in-progress: false
+
+jobs:
+  post-523-remediate-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt huggingface_hub
+
+      - name: Baixar checkpoint_vlm.json, master_index.csv e PDFs do Google Drive
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          python -u - <<'EOF'
+          import csv, io, json, os, ssl, time
+          from pathlib import Path
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          os.makedirs("work/pdfs", exist_ok=True)
+          sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
+          root_id = os.environ["GDRIVE_PERACARIDA_FOLDER_ID"]
+          creds = service_account.Credentials.from_service_account_info(
+              sa_info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+          )
+          drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+          def drive_exec(req, retries=3, backoff=5):
+              for attempt in range(retries + 1):
+                  try:
+                      return req.execute(num_retries=retries)
+                  except Exception as exc:
+                      if attempt >= retries:
+                          raise
+                      time.sleep(backoff * (2 ** attempt))
+
+          def find_child(parent, name, is_folder=False):
+              mf = "and mimeType='application/vnd.google-apps.folder'" if is_folder else ""
+              q = f"'{parent}' in parents and name='{name}' and trashed=false {mf}"
+              files = drive_exec(drive.files().list(q=q, fields="files(id, name)", pageSize=10)).get("files", [])
+              return files[0]["id"] if files else None
+
+          def download(file_id, out_path, retries=3, backoff=5):
+              for attempt in range(retries + 1):
+                  try:
+                      req = drive.files().get_media(fileId=file_id)
+                      with io.FileIO(out_path, "wb") as fh:
+                          dl = MediaIoBaseDownload(fh, req)
+                          done = False
+                          while not done:
+                              _, done = dl.next_chunk(num_retries=retries)
+                      return
+                  except (ssl.SSLError, BrokenPipeError, ConnectionResetError, OSError, Exception):
+                      if attempt >= retries:
+                          raise
+                      time.sleep(backoff * (2 ** attempt))
+
+          pipe_id = find_child(root_id, "_pipeline", is_folder=True)
+          vlm_id = find_child(root_id, "_dataset_vlm", is_folder=True)
+          download(find_child(pipe_id, "master_index.csv"), "work/master_index.csv")
+          download(find_child(vlm_id, "checkpoint_vlm.json"), "work/checkpoint_vlm.json")
+          print("checkpoint_vlm.json e master_index.csv baixados.")
+
+          # Lista e baixa os PDFs referenciados nas 5 ordens (somente leitura)
+          needed_pdfs = set()
+          ckpt = json.loads(Path("work/checkpoint_vlm.json").read_text(encoding="utf-8"))
+          for rec in ckpt.get("desc_records", []):
+              pf = os.path.basename(str(rec.get("pdf_file") or "").strip())
+              if pf.lower().endswith(".pdf"):
+                  needed_pdfs.add(pf)
+
+          orders = ["Amphipoda", "Cumacea", "Isopoda", "Mysida", "Tanaidacea"]
+          downloaded = 0
+          for order in orders:
+              ord_id = find_child(root_id, order, is_folder=True)
+              if not ord_id:
+                  continue
+              token = None
+              while True:
+                  res = drive_exec(
+                      drive.files().list(
+                          q=f"'{ord_id}' in parents and trashed=false and mimeType='application/pdf'",
+                          fields="nextPageToken, files(id, name)",
+                          pageSize=1000,
+                          pageToken=token,
+                      )
+                  )
+                  for item in res.get("files", []):
+                      name = item["name"]
+                      if needed_pdfs and name not in needed_pdfs:
+                          continue
+                      dest = f"work/pdfs/{name}"
+                      if os.path.exists(dest):
+                          continue
+                      try:
+                          download(item["id"], dest)
+                          downloaded += 1
+                      except Exception as exc:
+                          print(f"  ⚠️ Falha ao baixar PDF {order}/{name}: {str(exc)[:100]}")
+                  token = res.get("nextPageToken")
+                  if not token:
+                      break
+          print(f"PDFs baixados para work/pdfs/: {downloaded} (referenciados no checkpoint: {len(needed_pdfs)})")
+          EOF
+
+      - name: 1. Limpeza visual das imagens (visual_gate_crops.py)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          ARGS="--output-dir visual_gate_out --save-sheets"
+          if [ "${{ inputs.use_gemini_visual }}" = "true" ]; then
+            ARGS="$ARGS --use-gemini --max-sheets ${{ inputs.max_visual_sheets || '0' }}"
+          fi
+          python -u visual_gate_crops.py $ARGS
+
+      - name: 2. Validação pré-remediação + Remediação de texto com PDFs originais
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REMEDIATION_MAX_GEMINI_CALLS: ${{ inputs.remediation_max_gemini_calls || '100' }}
+        run: |
+          python -u validate_dataset_vlm.py \
+            --checkpoint work/checkpoint_vlm.json \
+            --pdf-dir work/pdfs \
+            --output-dir validation_out
+
+          REM_ARGS="--contract data_quality_contract.json --checkpoint work/checkpoint_vlm.json --validation-dir validation_out --pdf-dir work/pdfs --output-dir remediated_out --max-gemini-calls ${REMEDIATION_MAX_GEMINI_CALLS}"
+          if [ "${REMEDIATION_MAX_GEMINI_CALLS}" -gt 0 ]; then
+            REM_ARGS="$REM_ARGS --use-gemini"
+          fi
+          python -u remediate_dataset_vlm.py $REM_ARGS
+
+          # Unifica quarantine_records.json (visual gate + remediação) mantendo histórico completo
+          python -u - <<'EOF'
+          import json
+          from pathlib import Path
+
+          def load_q(path):
+              p = Path(path)
+              if not p.is_file():
+                  return {"desc_records": [], "img_records": []}
+              data = json.loads(p.read_text(encoding="utf-8"))
+              return {
+                  "desc_records": list(data.get("desc_records", [])),
+                  "img_records": list(data.get("img_records", [])),
+              }
+
+          q_rem = load_q("remediated_out/quarantine_records.json")
+          q_vis = load_q("visual_gate_out/quarantine_records.json")
+          seen_imgs = {str(r.get("image_file") or "") for r in q_rem["img_records"] if isinstance(r, dict)}
+          for r in q_vis["img_records"]:
+              fn = str(r.get("image_file") or "")
+              if fn and fn not in seen_imgs:
+                  q_rem["img_records"].append(r)
+                  seen_imgs.add(fn)
+
+          merged_json = json.dumps(q_rem, ensure_ascii=False, indent=2)
+          Path("remediated_out/quarantine_records.json").write_text(merged_json, encoding="utf-8")
+          Path("visual_gate_out/quarantine_records.json").write_text(merged_json, encoding="utf-8")
+          print(f"Quarentena unificada: {len(q_rem['desc_records'])} descrições | {len(q_rem['img_records'])} imagens.")
+          EOF
+
+      - name: 3. Auditoria final pós-remediação (audit_dataset_vlm.py + validation_summary.md)
+        run: |
+          python -u audit_dataset_vlm.py \
+            --checkpoint remediated_out/checkpoint_vlm_remediated.json \
+            --master-index work/master_index.csv \
+            --output validation_post_out/audit_report.md
+          python -u validate_dataset_vlm.py \
+            --checkpoint remediated_out/checkpoint_vlm_remediated.json \
+            --pdf-dir work/pdfs \
+            --output-dir validation_post_out
+
+      - name: 4. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: malududafran/peracarida-multimodal
+          HF_SYNC_LIMIT: ${{ inputs.sync_limit || '0' }}
+          HF_PRUNE_REMOTE: "true"
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          python -u publish_to_hf.py \
+            --prune-remote \
+            --work-dir work \
+            --visual-gate-dir visual_gate_out \
+            --remediated-dir remediated_out
+
+      - name: Publicar relatórios finais como Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: post-523-remediate-sync-${{ github.run_number }}
+          path: |
+            visual_gate_out/
+            remediated_out/
+            validation_post_out/
+            validation_out/validation_summary.md
+          if-no-files-found: warn
