@@ -21,6 +21,8 @@ DETECT_DPI = 140
 CROP_DPI = 300
 MAX_PLATES = 10
 GEMINI_RETRY_DELAYS = (5, 10)
+ALLOWED_CROP_LABELS = {"lateral_body", "dorsal_body"}
+CROP_PADDING_RATIO = 0.04
 
 SINGLE_SPECIMEN_TYPES = {"holotype", "lectotype", "neotype", "allotype"}
 TAXONOMIC_STOPWORDS = {"sp", "nov", "spp", "aff", "cf", "gen", "et", "comb", "stat", "n", "indet", "gr"}
@@ -499,25 +501,97 @@ def consolidate_multimodal_outputs(desc_records, img_records, csv_path, jsonl_pa
 
 
 # ==============================================================================
-# SCHEMAS PYDANTIC (MESMO PADRÃO DO NOTEBOOK 08 v2)
+# GUARDA GEOMÉTRICA PÓS-CROP E PADDING SEGURO (ANTI-ESCALA / ANTI-LEGENDA)
+# ==============================================================================
+def compute_padded_crop_box(box_2d, img_width, img_height, padding_ratio=CROP_PADDING_RATIO):
+    """Converte box_2d [ymin, xmin, ymax, xmax] (0-1000) em pixels com padding seguro."""
+    y1, x1, y2, x2 = [float(v) / 1000.0 for v in box_2d]
+    raw_x1, raw_y1 = int(round(x1 * img_width)), int(round(y1 * img_height))
+    raw_x2, raw_y2 = int(round(x2 * img_width)), int(round(y2 * img_height))
+    bw = max(0, raw_x2 - raw_x1)
+    bh = max(0, raw_y2 - raw_y1)
+    pad_x = int(round(bw * padding_ratio))
+    pad_y = int(round(bh * padding_ratio))
+    px1 = max(0, raw_x1 - pad_x)
+    py1 = max(0, raw_y1 - pad_y)
+    px2 = min(img_width, raw_x2 + pad_x)
+    py2 = min(img_height, raw_y2 + pad_y)
+    return px1, py1, px2, py2
+
+
+def is_likely_scale_or_caption(crop_img, threshold=200):
+    """Detecta recortes ruins (escala, legenda, miniatura, vazio ou bloco escuro)."""
+    gray = crop_img.convert("L")
+    w, h = gray.size
+    if w < 60 or h < 40 or (w * h) < 4000:
+        return True, "TINY_CROP_AREA"
+
+    aspect_ratio = w / float(h)
+    if aspect_ratio > 6.5 or aspect_ratio < 0.15:
+        return True, "EXTREME_ASPECT_RATIO"
+
+    pixels = gray.getdata()
+    total = w * h
+    dark = sum(1 for p in pixels if p < threshold)
+    ink_ratio = dark / float(total) if total > 0 else 0.0
+
+    if ink_ratio < 0.005:
+        return True, "LOW_INK_EMPTY"
+    if ink_ratio > 0.65:
+        return True, "HIGH_INK_SOLID"
+
+    # Heurística de tira fina (barra de escala ou linha de legenda)
+    if (h < 110 and aspect_ratio >= 3.2) or (w < 110 and aspect_ratio <= 0.31):
+        if ink_ratio < 0.08:
+            return True, "LIKELY_SCALE_BAR"
+        return True, "LIKELY_CAPTION_STRIP"
+
+    # Tira horizontal de legenda com múltiplas linhas/faixas de texto uniformes
+    if aspect_ratio >= 4.2 and h < 220 and 0.06 <= ink_ratio <= 0.45:
+        return True, "LIKELY_CAPTION_STRIP"
+
+    return False, ""
+
+
+# ==============================================================================
+# SCHEMAS PYDANTIC (MESMO PADRÃO DO NOTEBOOK 08 v2 + REGRAS NEGATIVAS RÍGIDAS)
 # ==============================================================================
 class BodyBox(BaseModel):
-    label: Literal["lateral_body", "dorsal_body", "carapace_lateral", "carapace_dorsal", "scale_bar"]
-    panel_letter: str = ""
-    species_name: str = ""
+    label: Literal["lateral_body", "dorsal_body", "carapace_lateral", "carapace_dorsal", "scale_bar"] = Field(
+        description=(
+            "Use SOMENTE 'lateral_body' ou 'dorsal_body' para habitus completo (cabeça/rostro até telson/urópodos). "
+            "NUNCA inclua barras de escala isoladas, legendas/textos, rótulos (Fig., A, B, scale), peças bucais, "
+            "apêndices dissecados (antenas, mandíbulas, pereópodos, pleópodos, urópodos) ou detalhes de tegumento/SEM."
+        )
+    )
+    panel_letter: str = Field(default="", description="Letra do painel se houver (ex.: A, B).")
+    species_name: str = Field(default="", description="Binômio científico da espécie mostrada nesse painel.")
     specimen_provenance: Literal["holotype", "paratype", "allotype", "lectotype", "neotype", "unspecified"] = "unspecified"
-    is_sem_or_photo: bool = False
-    box_2d: List[int]
-    confidence: float = 0.9
+    is_sem_or_photo: bool = Field(
+        default=False,
+        description="True se for micrografia SEM/MEV ou detalhe de tegumento (será excluído do recorte de habitus).",
+    )
+    box_2d: List[int] = Field(
+        description=(
+            "[ymin, xmin, ymax, xmax] normalizado 0-1000. Deve envolver o corpo inteiro sem cortar cabeça/rostro "
+            "nem telson/urópodos; aperte a caixa se estiver sobrepondo apêndice solto ao lado ou texto/legenda."
+        )
+    )
+    confidence: float = Field(default=0.9, description="Confiança entre 0 e 1.")
 
 class PlateDetectionResult(BaseModel):
-    page_has_whole_body_or_carapace_view: bool
+    page_has_whole_body_or_carapace_view: bool = Field(
+        description="True somente se houver habitus completo (corpo inteiro) em vista lateral_body ou dorsal_body."
+    )
     figure_number: str = ""
     caption_verbatim: str = ""
     dorsal_scope: Literal["whole_body", "carapace_only", "not_present"] = "not_present"
     scale_bar_present: bool = False
     editorial_anomaly_note: str = ""
-    boxes: List[BodyBox] = Field(default_factory=list)
+    boxes: List[BodyBox] = Field(
+        default_factory=list,
+        description="Retorne SOMENTE caixas limpas de lateral_body e dorsal_body de corpo inteiro. Omita tudo o mais.",
+    )
 
 class SpeciesRecord(BaseModel):
     species_name: str
@@ -685,8 +759,16 @@ def main():
                     pix_det = pg.get_pixmap(dpi=DETECT_DPI)
                     img_det = Image.frombytes("RGB", [pix_det.width, pix_det.height], pix_det.samples)
                     prompt_vis = (
-                        "Identifique apenas vistas externas macroscópicas (lateral_body, dorsal_body, carapace_lateral, carapace_dorsal, scale_bar). "
-                        "Ignore apêndices dissecados. Formato obrigatório de box_2d: [ymin, xmin, ymax, xmax] normalizado 0-1000.\n"
+                        "TAREFA: Detecte EXCLUSIVAMENTE vistas completas e limpas de corpo inteiro (habitus completo, "
+                        "da cabeça/rostro ao telson/urópodos) com rótulo 'lateral_body' ou 'dorsal_body'.\n"
+                        "EXCLUIR SEMPRE (NÃO retornar caixa):\n"
+                        "- barras de escala isoladas (mm, réguas, linhas com números);\n"
+                        "- legendas, textos ou rótulos de figura (Fig., A, B, scale);\n"
+                        "- peças bucais e apêndices dissecados/isolados (antenas, mandíbulas, pereópodos, pleópodos, urópodos);\n"
+                        "- carapaças isoladas sem o resto do corpo;\n"
+                        "- detalhes de tegumento ou micrografias SEM.\n"
+                        "Se uma caixa do bicho encostar em um apêndice solto ao lado ou texto, aperte o box_2d para excluir o ruído "
+                        "ou omita a caixa. Formato obrigatório de box_2d: [ymin, xmin, ymax, xmax] normalizado 0-1000.\n"
                         f"Texto da página:\n{ptext}"
                     )
                     try:
@@ -709,14 +791,29 @@ def main():
                     pix_hi = pg.get_pixmap(dpi=CROP_DPI)
                     img_hi = Image.frombytes("RGB", [pix_hi.width, pix_hi.height], pix_hi.samples)
                     for b_idx, box in enumerate(det.boxes, 1):
-                        y1, x1, y2, x2 = [float(v) / 1000.0 for v in box.box_2d]
-                        px1, py1 = max(0, int(x1 * img_hi.width)), max(0, int(y1 * img_hi.height))
-                        px2, py2 = min(img_hi.width, int(x2 * img_hi.width)), min(img_hi.height, int(y2 * img_hi.height))
-                        if (px2 - px1) < 40 or (py2 - py1) < 25:
+                        if box.label not in ALLOWED_CROP_LABELS:
+                            print(f"  ⏭️ Caixa ignorada (rótulo fora de lateral_body/dorsal_body): {box.label}")
                             continue
+                        if box.is_sem_or_photo:
+                            print(f"  ⏭️ Caixa ignorada (SEM/foto de tegumento): {box.species_name} ({box.label})")
+                            continue
+
+                        px1, py1, px2, py2 = compute_padded_crop_box(
+                            box.box_2d, img_hi.width, img_hi.height, padding_ratio=CROP_PADDING_RATIO
+                        )
+                        if (px2 - px1) < 60 or (py2 - py1) < 40:
+                            print(f"  ⏭️ Recorte descartado (TINY_CROP_AREA): {px2 - px1}x{py2 - py1}px")
+                            continue
+
+                        cropped = img_hi.crop((px1, py1, px2, py2))
+                        is_bad, bad_reason = is_likely_scale_or_caption(cropped)
+                        if is_bad:
+                            print(f"  🚫 Recorte descartado pela trava pós-crop ({bad_reason}): p{pno + 1} {box.species_name} ({box.label})")
+                            continue
+
                         fname = f"{sha[:8]}_p{pno+1:03d}_{slugify(box.species_name, 24)}_{box.label}_{slugify(box.panel_letter or f'b{b_idx}', 6)}.png"
                         local_png = f"work/imgs/{fname}"
-                        img_hi.crop((px1, py1, px2, py2)).save(local_png, format="PNG", optimize=True)
+                        cropped.save(local_png, format="PNG", optimize=True)
                         pdf_local_pngs.append(local_png)
 
                         ord_img = sp_order_map.get(box.species_name.lower(), fallback_order)

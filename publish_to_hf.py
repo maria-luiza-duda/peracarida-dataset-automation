@@ -63,6 +63,7 @@ METADATA_FILENAMES: Tuple[str, ...] = (
     "peracarida_vlm_3d_ready.jsonl",
     "checkpoint_vlm_remediated.json",
     "quarantine_records.json",
+    "visual_gate_report.csv",
     "remediation_actions.csv",
     "remediation_summary.md",
     "data_quality_contract.json",
@@ -406,6 +407,35 @@ def _resolve_repo_id(explicit_repo_id: Optional[str]) -> str:
     return DEFAULT_REPO_ID
 
 
+def _load_blocked_png_names(search_dirs: Sequence[Path]) -> Set[str]:
+    """Lê quarantine_records.json e visual_gate_report.csv e retorna PNGs bloqueados."""
+    blocked: Set[str] = set()
+    for base in search_dirs:
+        q_path = base / "quarantine_records.json"
+        if q_path.is_file():
+            try:
+                data = json.loads(q_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for rec in data.get("img_records", []):
+                        if isinstance(rec, dict) and rec.get("image_file"):
+                            blocked.add(Path(str(rec["image_file"]).strip()).name)
+            except Exception as exc:
+                print(f"  ⚠️ Falha ao ler {q_path}: {str(exc)[:100]}")
+
+        vg_path = base / "visual_gate_report.csv"
+        if vg_path.is_file():
+            try:
+                with vg_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        status = str(row.get("final_status") or "").strip().upper()
+                        fname = str(row.get("image_file") or "").strip()
+                        if status == "REJECT" and fname:
+                            blocked.add(Path(fname).name)
+            except Exception as exc:
+                print(f"  ⚠️ Falha ao ler {vg_path}: {str(exc)[:100]}")
+    return blocked
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sincroniza incrementalmente metadados e recortes PNG (Local + Google Drive) com o Hugging Face Datasets."
@@ -414,8 +444,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--work-dir", type=Path, default=Path("work"), help="Pasta de trabalho do lote (padrão: work/).")
     parser.add_argument("--images-dir", type=Path, default=Path("work/imgs"), help="Pasta com recortes PNG locais (padrão: work/imgs/).")
     parser.add_argument("--remediated-dir", type=Path, default=Path("remediated_out"), help="Pasta com saídas de remediação.")
+    parser.add_argument("--visual-gate-dir", type=Path, default=Path("visual_gate_out"), help="Pasta com visual_gate_report.csv e quarantine_records.json.")
     parser.add_argument("--repo-root", type=Path, default=Path("."), help="Raiz do repositório.")
     parser.add_argument("--sync-limit", type=int, default=None, help="Limite de PNGs enviados por rodada (0 = sem limite; padrão env HF_SYNC_LIMIT ou 300).")
+    parser.add_argument("--prune-remote", action="store_true", help="Remove do HF imagens em images/ que estejam em quarentena ou reprovadas no visual_gate_report.csv.")
     parser.add_argument("--skip-drive", action="store_true", help="Não consulta o Google Drive (usa apenas arquivos locais).")
     parser.add_argument("--dry-run", action="store_true", help="Simula a sincronização sem enviar nada ao Hugging Face.")
     parser.add_argument("--private", action="store_true", help="Cria o dataset como privado (padrão: público).")
@@ -426,7 +458,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
     repo_id = _resolve_repo_id(args.repo_id)
     sync_limit = _parse_sync_limit(args.sync_limit)
-    search_dirs = [args.work_dir, args.remediated_dir, args.repo_root]
+    prune_remote = bool(args.prune_remote or os.environ.get("HF_PRUNE_REMOTE", "").strip().lower() in {"1", "true", "yes"})
+    search_dirs = [args.work_dir, args.visual_gate_dir, args.remediated_dir, args.repo_root]
+
+    blocked_pngs = _load_blocked_png_names(search_dirs)
+    if blocked_pngs:
+        print(f"🚫 Imagens bloqueadas por quarentena / visual_gate: {len(blocked_pngs)}")
 
     # 1. Conecta ao Google Drive (quando credenciais estiverem disponíveis)
     drive = None
@@ -456,10 +493,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     print(f"📦 Metadados localizados (sem PDFs): {len(metadata_files)} arquivos")
     for _, remote_name in metadata_files:
         print(f"  - {remote_name}")
-    print(f"🖼️  Recortes PNG locais: {len(local_pngs)} | Drive: {len(drive_pngs)} | HF_SYNC_LIMIT={sync_limit}")
+    print(f"🖼️  Recortes PNG locais: {len(local_pngs)} | Drive: {len(drive_pngs)} | HF_SYNC_LIMIT={sync_limit} | prune_remote={prune_remote}")
 
     if args.dry_run:
-        all_candidates = set(local_pngs.keys()) | set(drive_pngs.keys())
+        all_candidates = (set(local_pngs.keys()) | set(drive_pngs.keys())) - blocked_pngs
         stats = _compute_snapshot_stats(
             search_dirs,
             local_png_count=len(local_pngs),
@@ -471,7 +508,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         print(
             f"[DRY-RUN] Snapshot: {stats['done_pdfs']}/{stats['total_pdfs']} PDFs "
             f"({stats['completion_pct']:.1f}%) | {stats['desc_count']} descrições | "
-            f"{stats['img_count']} registros de imagem | {len(all_candidates)} PNGs únicos"
+            f"{stats['img_count']} registros de imagem | {len(all_candidates)} PNGs limpos"
         )
         print(f"[DRY-RUN] README.md gerado ({len(card)} chars). Nenhum upload realizado.")
         return 0
@@ -482,7 +519,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return 0
 
     try:
-        from huggingface_hub import CommitOperationAdd, HfApi
+        from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
     except ImportError as exc:
         raise RuntimeError(
             "Biblioteca 'huggingface_hub' não instalada. Execute: pip install huggingface_hub"
@@ -498,19 +535,51 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     }
     print(f"🌐 Já presentes no Hugging Face (images/): {len(existing_png_names)} PNG(s).")
 
-    # 2. Monta fila incremental de PNGs faltantes (prioriza locais, depois Drive)
+    # 2. Remove do Hugging Face imagens já publicadas que estão bloqueadas/em quarentena
+    deleted_png_count = 0
+    if prune_remote and blocked_pngs:
+        to_delete = sorted(existing_png_names & blocked_pngs)
+        if to_delete:
+            print(f"🧹 Removendo {len(to_delete)} PNG(s) reprovado(s)/em quarentena do Hugging Face...")
+            del_total_parts = (len(to_delete) + UPLOAD_CHUNK_SIZE - 1) // UPLOAD_CHUNK_SIZE
+            for part_idx in range(del_total_parts):
+                chunk = to_delete[part_idx * UPLOAD_CHUNK_SIZE : (part_idx + 1) * UPLOAD_CHUNK_SIZE]
+                del_ops = [CommitOperationDelete(path_in_repo=f"images/{name}") for name in chunk]
+                api.create_commit(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    operations=del_ops,
+                    commit_message=f"Prune quarantined/rejected PNGs [part {part_idx + 1}/{del_total_parts}] (-{len(del_ops)} PNGs)",
+                )
+                deleted_png_count += len(del_ops)
+                print(f"  🗑️  Prune commit {part_idx + 1}/{del_total_parts} concluído (-{len(del_ops)} PNGs).")
+            existing_png_names -= set(to_delete)
+        else:
+            print("🧹 Nenhum PNG bloqueado encontrado no remoto para remover.")
+
+    # 3. Monta fila incremental de PNGs limpos faltantes (prioriza locais, depois Drive)
     missing_queue: List[Tuple[str, Optional[Path], Optional[str]]] = []
     seen_queued: Set[str] = set()
+    skipped_blocked = 0
 
     for name in sorted(local_pngs.keys()):
+        if name in blocked_pngs:
+            skipped_blocked += 1
+            continue
         if name not in existing_png_names and name not in seen_queued:
             missing_queue.append((name, local_pngs[name], None))
             seen_queued.add(name)
 
     for name in sorted(drive_pngs.keys()):
+        if name in blocked_pngs:
+            skipped_blocked += 1
+            continue
         if name not in existing_png_names and name not in seen_queued:
             missing_queue.append((name, None, drive_pngs[name]))
             seen_queued.add(name)
+
+    if skipped_blocked:
+        print(f"🚫 {skipped_blocked} recorte(s) local/Drive ignorado(s) por estarem em quarentena/visual_gate.")
 
     total_missing = len(missing_queue)
     if sync_limit > 0 and total_missing > sync_limit:
@@ -518,9 +587,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         print(f"⏳ Aplicando HF_SYNC_LIMIT={sync_limit}: enviando {len(to_upload)} de {total_missing} PNG(s) faltante(s).")
     else:
         to_upload = missing_queue
-        print(f"🔄 PNGs faltantes para enviar nesta rodada: {len(to_upload)}.")
+        print(f"🔄 PNGs limpos faltantes para enviar nesta rodada: {len(to_upload)}.")
 
-    # 3. Envia metadados + README.md + PNGs em commits em lote (limpando cache temporário)
+    # 4. Envia metadados + README.md + PNGs em commits em lote (limpando cache temporário)
     uploaded_png_count = 0
     with tempfile.TemporaryDirectory(prefix="hf_sync_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -541,7 +610,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 repo_id=repo_id,
                 repo_type="dataset",
                 operations=meta_ops,
-                commit_message=f"Update metadata snapshot: {stats['done_pdfs']}/{stats['total_pdfs']} PDFs (+0 PNGs)",
+                commit_message=(
+                    f"Update metadata snapshot: {stats['done_pdfs']}/{stats['total_pdfs']} PDFs "
+                    f"(+{0} / -{deleted_png_count} PNGs)"
+                ),
             )
             print("  ✅ Metadados e README.md atualizados (nenhum PNG novo pendente).")
         else:
@@ -580,7 +652,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     ops.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card_md.encode("utf-8")))
                     msg = (
                         f"Sync dataset snapshot: {stats['done_pdfs']}/{stats['total_pdfs']} PDFs "
-                        f"(+{uploaded_png_count} PNGs) [part {part_idx + 1}/{total_parts}]"
+                        f"(+{uploaded_png_count} / -{deleted_png_count} PNGs) [part {part_idx + 1}/{total_parts}]"
                     )
                 else:
                     msg = f"Sync cropped PNGs batch [part {part_idx + 1}/{total_parts}] (+{len(ops)} PNGs)"
@@ -596,7 +668,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     final_remote = len(existing_png_names) + uploaded_png_count
     print(
         f"✅ Sincronização concluída em https://huggingface.co/datasets/{repo_id} | "
-        f"+{uploaded_png_count} PNG(s) enviado(s) | total no HF: {final_remote} PNG(s) | "
+        f"+{uploaded_png_count} / -{deleted_png_count} PNG(s) | total no HF: {final_remote} PNG(s) | "
         f"restantes: {max(0, total_missing - uploaded_png_count)}."
     )
     return 0

@@ -1,0 +1,68 @@
+name: Clean Visual Gate & Sync Hugging Face
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_gemini:
+        description: "Ativar Fase B (grades 4x4 no Gemini) — false = apenas heurística grátis"
+        type: boolean
+        required: false
+        default: false
+      max_sheets:
+        description: "Limite de grades 4x4 na Fase B (0 = todas)"
+        required: false
+        default: "0"
+      sync_limit:
+        description: "Limite de PNGs limpos enviados ao HF (0 = todos)"
+        required: false
+        default: "0"
+
+concurrency:
+  group: hf-peracarida-multimodal-sync
+  cancel-in-progress: false
+
+jobs:
+  clean-and-sync-hf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt huggingface_hub
+
+      - name: 1. Auditoria visual dos recortes (Fase A + Fase B opcional 4x4)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: |
+          ARGS="--output-dir visual_gate_out --save-sheets"
+          if [ "${{ inputs.use_gemini }}" = "true" ]; then
+            ARGS="$ARGS --use-gemini --max-sheets ${{ inputs.max_sheets || '0' }}"
+          fi
+          python -u visual_gate_crops.py $ARGS
+
+      - name: 2. Limpar imagens reprovadas do Hugging Face e sincronizar apenas PNGs limpos
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: malududafran/peracarida-multimodal
+          HF_SYNC_LIMIT: ${{ inputs.sync_limit || '0' }}
+          HF_PRUNE_REMOTE: "true"
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
+        run: python -u publish_to_hf.py --prune-remote --visual-gate-dir visual_gate_out
+
+      - name: Publicar relatório e quarentena como Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-gate-clean-${{ github.run_number }}
+          path: visual_gate_out/
+          if-no-files-found: warn
