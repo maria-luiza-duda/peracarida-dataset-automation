@@ -4,11 +4,13 @@ name: Post-523 Remediate & Sync Dataset
 # NÃO executa run_daily_batch.py e mantém daily_vlm.yml e clean_and_sync_hf.yml intactos.
 #
 # Ordem exata:
-#   1. Download de checkpoint_vlm.json, master_index.csv e PDFs originais do Drive
-#   2. Limpeza visual (visual_gate_crops.py — Fase A + Fase B 4x4 Gemini opcional)
-#   3. Validação inicial contra PDFs + Remediação de texto (remediate_dataset_vlm.py)
-#   4. Auditoria final pós-remediação (audit_dataset_vlm.py + validate_dataset_vlm.py)
-#   5. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
+#   0. Download de checkpoint_vlm.json, master_index.csv e PDFs originais do Drive
+#   1. Limpeza visual (visual_gate_crops.py — Fase A + Fase B 4x4 Gemini opcional)
+#   2. Validação pré-remediação + Remediação de texto (remediate_dataset_vlm.py) + consolidação CSV/JSONL
+#   3. Planilha inicial de auditoria por espécie (build_species_audit_table.py — 0 cota)
+#   4. Auto-cura direcionada (heal_incomplete_species.py — apenas binding_perfect = NÃO)
+#   5. Auditoria final (audit_dataset_vlm.py) + planilha atualizada (build_species_audit_table.py)
+#   6. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
 
 on:
   workflow_dispatch:
@@ -25,7 +27,16 @@ on:
       remediation_max_gemini_calls:
         description: "Limite de chamadas Gemini na remediação de texto (0 = só determinístico)"
         required: false
-        default: "100"
+        default: "80"
+      heal_max_gemini_calls:
+        description: "Limite de chamadas Gemini na auto-cura das espécies incompletas"
+        required: false
+        default: "80"
+      heal_dry_run:
+        description: "Dry-run da auto-cura (true = só lista o que falta, 0 cota; false = re-recorta/re-extrai)"
+        type: boolean
+        required: false
+        default: true
       sync_limit:
         description: "Limite de PNGs limpos enviados ao Hugging Face (0 = todos)"
         required: false
@@ -164,7 +175,7 @@ jobs:
       - name: 2. Validação pré-remediação + Remediação de texto com PDFs originais
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          REMEDIATION_MAX_GEMINI_CALLS: ${{ inputs.remediation_max_gemini_calls || '100' }}
+          REMEDIATION_MAX_GEMINI_CALLS: ${{ inputs.remediation_max_gemini_calls || '80' }}
         run: |
           python -u validate_dataset_vlm.py \
             --checkpoint work/checkpoint_vlm.json \
@@ -177,10 +188,12 @@ jobs:
           fi
           python -u remediate_dataset_vlm.py $REM_ARGS
 
-          # Unifica quarantine_records.json (visual gate + remediação) mantendo histórico completo
+          # Unifica quarantine_records.json (visual gate + remediação) e consolida CSVs/JSONL a partir do checkpoint remediado
           python -u - <<'EOF'
           import json
           from pathlib import Path
+          import pandas as pd
+          import run_daily_batch as rdb
 
           def load_q(path):
               p = Path(path)
@@ -205,20 +218,67 @@ jobs:
           Path("remediated_out/quarantine_records.json").write_text(merged_json, encoding="utf-8")
           Path("visual_gate_out/quarantine_records.json").write_text(merged_json, encoding="utf-8")
           print(f"Quarentena unificada: {len(q_rem['desc_records'])} descrições | {len(q_rem['img_records'])} imagens.")
+
+          ckpt_rem = json.loads(Path("remediated_out/checkpoint_vlm_remediated.json").read_text(encoding="utf-8"))
+          desc_records = ckpt_rem.get("desc_records", [])
+          img_records = ckpt_rem.get("img_records", [])
+          pd.DataFrame(desc_records).to_csv("remediated_out/peracarida_descricoes_vlm.csv", index=False, encoding="utf-8-sig")
+          pd.DataFrame(img_records).to_csv("remediated_out/peracarida_imagens_vlm.csv", index=False, encoding="utf-8-sig")
+          rdb.consolidate_multimodal_outputs(
+              desc_records,
+              img_records,
+              "remediated_out/peracarida_multimodal_binding_vlm.csv",
+              "remediated_out/peracarida_vlm_3d_ready.jsonl",
+          )
+          print(f"CSVs/JSONL remediados consolidados: {len(desc_records)} descrições | {len(img_records)} imagens.")
           EOF
 
-      - name: 3. Auditoria final pós-remediação (audit_dataset_vlm.py + validation_summary.md)
+      - name: 3. Planilha inicial de auditoria por espécie (build_species_audit_table.py — 0 cota)
+        run: |
+          python -u build_species_audit_table.py \
+            --binding remediated_out/peracarida_multimodal_binding_vlm.csv \
+            --descriptions remediated_out/peracarida_descricoes_vlm.csv \
+            --master-index work/master_index.csv \
+            --quarantine remediated_out/quarantine_records.json \
+            --visual-gate visual_gate_out/visual_gate_report.csv \
+            --output-dir species_audit_before
+
+      - name: 4. Auto-cura direcionada das espécies incompletas (heal_incomplete_species.py)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HEAL_MAX_GEMINI_CALLS: ${{ inputs.heal_max_gemini_calls || '80' }}
+        run: |
+          HEAL_ARGS="--audit-csv species_audit_before/species_completeness_audit.csv --checkpoint remediated_out/checkpoint_vlm_remediated.json --pdf-dir work/pdfs --images-dir work/imgs --output-dir healed_out --max-gemini-calls ${HEAL_MAX_GEMINI_CALLS}"
+          if [ "${{ inputs.heal_dry_run }}" = "true" ]; then
+            HEAL_ARGS="$HEAL_ARGS --dry-run"
+          fi
+          python -u heal_incomplete_species.py $HEAL_ARGS
+
+      - name: 5. Auditoria final e planilha por espécie atualizada
         run: |
           python -u audit_dataset_vlm.py \
-            --checkpoint remediated_out/checkpoint_vlm_remediated.json \
+            --checkpoint healed_out/checkpoint_vlm_healed.json \
             --master-index work/master_index.csv \
             --output validation_post_out/audit_report.md
           python -u validate_dataset_vlm.py \
-            --checkpoint remediated_out/checkpoint_vlm_remediated.json \
+            --checkpoint healed_out/checkpoint_vlm_healed.json \
             --pdf-dir work/pdfs \
             --output-dir validation_post_out
+          python -u build_species_audit_table.py \
+            --binding healed_out/peracarida_multimodal_binding_vlm.csv \
+            --descriptions healed_out/peracarida_descricoes_vlm.csv \
+            --master-index work/master_index.csv \
+            --quarantine remediated_out/quarantine_records.json \
+            --visual-gate visual_gate_out/visual_gate_report.csv \
+            --output-dir species_audit_after
 
-      - name: 4. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
+          # Disponibiliza os CSVs/JSONL mais recentes em work/ para o publish_to_hf.py
+          cp -f healed_out/peracarida_descricoes_vlm.csv work/peracarida_descricoes_vlm.csv
+          cp -f healed_out/peracarida_imagens_vlm.csv work/peracarida_imagens_vlm.csv
+          cp -f healed_out/peracarida_multimodal_binding_vlm.csv work/peracarida_multimodal_binding_vlm.csv
+          cp -f healed_out/peracarida_vlm_3d_ready.jsonl work/peracarida_vlm_3d_ready.jsonl
+
+      - name: 6. Publicação e poda no Hugging Face (publish_to_hf.py --prune-remote)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO_ID: malududafran/peracarida-multimodal
@@ -230,6 +290,7 @@ jobs:
           python -u publish_to_hf.py \
             --prune-remote \
             --work-dir work \
+            --images-dir work/imgs \
             --visual-gate-dir visual_gate_out \
             --remediated-dir remediated_out
 
@@ -241,6 +302,9 @@ jobs:
           path: |
             visual_gate_out/
             remediated_out/
+            species_audit_before/
+            healed_out/
+            species_audit_after/
             validation_post_out/
             validation_out/validation_summary.md
           if-no-files-found: warn
