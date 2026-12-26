@@ -47,4 +47,8 @@ jobs:
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: malududafran/peracarida-multimodal
+          HF_SYNC_LIMIT: "300"
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_PERACARIDA_FOLDER_ID: ${{ secrets.GDRIVE_PERACARIDA_FOLDER_ID }}
         run: python -u publish_to_hf.py
