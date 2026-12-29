@@ -436,6 +436,40 @@ def _load_blocked_png_names(search_dirs: Sequence[Path]) -> Set[str]:
     return blocked
 
 
+def _load_rescued_png_names(
+    explicit_path: Optional[Path],
+    search_dirs: Sequence[Path],
+) -> Set[str]:
+    """Lê ``rescue_list.json`` (opcional) e retorna os ``rescued_filenames``."""
+    candidates: List[Path] = []
+    if explicit_path is not None:
+        candidates.append(explicit_path)
+    else:
+        for base in search_dirs:
+            candidates.append(base / "rescue_list.json")
+
+    rescued: Set[str] = set()
+    for cand in candidates:
+        if not cand.is_file():
+            if explicit_path is not None:
+                print(f"  ⚠️ rescue_list.json especificado não encontrado: {cand}")
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            names = data.get("rescued_filenames", []) if isinstance(data, dict) else []
+            if isinstance(names, list):
+                for entry in names:
+                    fname = Path(str(entry).strip()).name
+                    if fname:
+                        rescued.add(fname)
+            print(f"🛟 Carregado {cand}: {len(rescued)} filename(s) na lista de resgate.")
+            if explicit_path is not None:
+                break
+        except Exception as exc:
+            print(f"  ⚠️ Falha ao ler {cand}: {str(exc)[:100]}")
+    return rescued
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sincroniza incrementalmente metadados e recortes PNG (Local + Google Drive) com o Hugging Face Datasets."
@@ -445,6 +479,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--images-dir", type=Path, default=Path("work/imgs"), help="Pasta com recortes PNG locais (padrão: work/imgs/).")
     parser.add_argument("--remediated-dir", type=Path, default=Path("remediated_out"), help="Pasta com saídas de remediação.")
     parser.add_argument("--visual-gate-dir", type=Path, default=Path("visual_gate_out"), help="Pasta com visual_gate_report.csv e quarantine_records.json.")
+    parser.add_argument("--rescue-list", type=Path, default=None, help="Caminho opcional para rescue_list.json (padrão: busca na raiz ou em visual_gate_out/).")
     parser.add_argument("--repo-root", type=Path, default=Path("."), help="Raiz do repositório.")
     parser.add_argument("--sync-limit", type=int, default=None, help="Limite de PNGs enviados por rodada (0 = sem limite; padrão env HF_SYNC_LIMIT ou 300).")
     parser.add_argument("--prune-remote", action="store_true", help="Remove do HF imagens em images/ que estejam em quarentena ou reprovadas no visual_gate_report.csv.")
@@ -459,9 +494,19 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     repo_id = _resolve_repo_id(args.repo_id)
     sync_limit = _parse_sync_limit(args.sync_limit)
     prune_remote = bool(args.prune_remote or os.environ.get("HF_PRUNE_REMOTE", "").strip().lower() in {"1", "true", "yes"})
-    search_dirs = [args.work_dir, args.visual_gate_dir, args.remediated_dir, args.repo_root]
+    search_dirs = [args.repo_root, args.visual_gate_dir, args.work_dir, args.remediated_dir]
 
     blocked_pngs = _load_blocked_png_names(search_dirs)
+    rescued_pngs = _load_rescued_png_names(args.rescue_list, search_dirs)
+    effectively_rescued = blocked_pngs & rescued_pngs
+    if effectively_rescued:
+        blocked_pngs -= effectively_rescued
+        print(
+            f"🛟 Imagens resgatadas via rescue_list.json: {len(effectively_rescued)} "
+            "(não serão ignoradas nem podadas do Hugging Face)."
+        )
+    elif rescued_pngs:
+        print(f"🛟 rescue_list.json lido ({len(rescued_pngs)} nomes), mas nenhum constava na quarentena atual.")
     if blocked_pngs:
         print(f"🚫 Imagens bloqueadas por quarentena / visual_gate: {len(blocked_pngs)}")
 
