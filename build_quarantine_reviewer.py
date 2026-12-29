@@ -3,8 +3,8 @@
 
 Lê ``visual_gate_out/visual_gate_report.csv`` (sem dependências externas e com
 0 chamadas à API do Gemini), filtra por padrão os vereditos recuperáveis mais
-promissores e gera um único arquivo ``review_quarantine.html`` que funciona
-abrindo diretamente no navegador (duplo clique).
+promissores e exibe lado a lado **Original vs. Limpa (OpenCV)** (quando
+``--cleaned-dir`` existir).
 
 Vereditos recuperáveis incluídos por padrão:
 - ``HIGH_INK_SOLID``
@@ -15,16 +15,27 @@ Vereditos recuperáveis incluídos por padrão:
 Use ``--include-all`` para exibir todos os registros com ``final_status=REJECT``
 (incluindo ``NON_WHOLE_BODY_LABEL``).
 
-Exemplos de uso:
-    # Local (apontando para a pasta baixada do Google Drive)
-    python build_quarantine_reviewer.py \
-      --report-csv visual_gate_out/visual_gate_report.csv \
-      --images-dir _dataset_vlm/imagens
+Opções de 1 clique por cartão (salvas automaticamente no ``localStorage``):
+- **Usar Limpa** (verde)
+- **Usar Original** (azul — útil se o OpenCV cortou cerda ou mexeu em foto SEM)
+- **Manter em Quarentena** (vermelho/padrão)
 
-    # Arquivo 100% autocontido (ótimo para gerar no Colab e baixar para o PC)
+O botão **Exportar ``rescue_list.json``** salva:
+``{"rescued_filenames": [...], "source_choice": {"arquivo.png": "cleaned"|"original"}, "updated_at": "..."}``
+totalmente retrocompatível com ``publish_to_hf.py``.
+
+Exemplos de uso:
+    # Local (Original vs. Limpa)
     python build_quarantine_reviewer.py \
       --report-csv visual_gate_out/visual_gate_report.csv \
       --images-dir _dataset_vlm/imagens \
+      --cleaned-dir visual_gate_out/cleaned_quarantine
+
+    # Arquivo 100% autocontido (ótimo para abrir no tablet/Android)
+    python build_quarantine_reviewer.py \
+      --report-csv visual_gate_out/visual_gate_report.csv \
+      --images-dir _dataset_vlm/imagens \
+      --cleaned-dir visual_gate_out/cleaned_quarantine \
       --embed-images
 """
 
@@ -63,10 +74,10 @@ def _read_csv(path: Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh))
 
 
-def _index_local_images(images_dir: Path) -> Dict[str, Path]:
+def _index_local_images(images_dir: Optional[Path]) -> Dict[str, Path]:
     """Mapeia ``nome_lower -> Path`` recursivamente em ``images_dir``."""
     index: Dict[str, Path] = {}
-    if not images_dir.is_dir():
+    if images_dir is None or not images_dir.is_dir():
         return index
     for p in sorted(images_dir.rglob("*.png")):
         if p.is_file():
@@ -107,10 +118,34 @@ def _load_optional_metadata(meta_csv: Optional[Path]) -> Dict[str, Dict[str, str
     return meta
 
 
+def _load_cleaning_report(cleaned_dir: Optional[Path]) -> Dict[str, Dict[str, str]]:
+    if cleaned_dir is None:
+        return {}
+    rep = cleaned_dir / "cleaning_report.csv"
+    if not rep.is_file():
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    try:
+        with rep.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                fname = Path(_clean_str(row.get("image_file"))).name.lower()
+                if fname:
+                    out[fname] = {
+                        "mode": _clean_str(row.get("mode")),
+                        "removed_components": _clean_str(row.get("removed_components")),
+                        "removed_area_pct": _clean_str(row.get("removed_area_pct")),
+                    }
+    except Exception:
+        return {}
+    return out
+
+
 def _infer_species_from_filename(filename: str) -> str:
-    """Fallback simples: extrai o slug de espécie do padrão ``sha_pNNN_Especie_label.png``."""
     stem = Path(filename).stem
-    m = re.match(r"^[0-9a-fA-F]{6,12}_p\d+_(.+?)_(?:lateral_body|dorsal_body|carapace_lateral|carapace_dorsal|scale_bar)", stem)
+    m = re.match(
+        r"^[0-9a-fA-F]{6,12}_p\d+_(.+?)_(?:lateral_body|dorsal_body|carapace_lateral|carapace_dorsal|scale_bar)",
+        stem,
+    )
     if m:
         return m.group(1).replace("_", " ").strip()
     return ""
@@ -130,16 +165,19 @@ def _resolve_image_src(path: Optional[Path], embed_images: bool) -> Tuple[str, b
 def build_items(
     report_rows: Sequence[Dict[str, str]],
     image_index: Dict[str, Path],
+    cleaned_index: Dict[str, Path],
+    cleaning_meta: Dict[str, Dict[str, str]],
     metadata_map: Dict[str, Dict[str, str]],
     include_all: bool,
     embed_images: bool,
-) -> Tuple[List[Dict[str, object]], int, int]:
-    """Filtra registros rejeitados e prepara lista de cartões para o HTML."""
+) -> Tuple[List[Dict[str, object]], int, int, int]:
+    """Filtra registros rejeitados e prepara lista de cartões lado a lado."""
     recoverable: Set[str] = set(DEFAULT_RECOVERABLE_VERDICTS)
     items: List[Dict[str, object]] = []
     seen: Set[str] = set()
-    found_local = 0
-    missing_local = 0
+    found_orig = 0
+    found_clean = 0
+    missing_orig = 0
 
     for row in report_rows:
         status = _clean_str(row.get("final_status")).upper()
@@ -154,14 +192,20 @@ def build_items(
             continue
         seen.add(fname.lower())
 
-        local_path = image_index.get(fname.lower())
-        img_src, exists = _resolve_image_src(local_path, embed_images=embed_images)
-        if exists:
-            found_local += 1
+        orig_path = image_index.get(fname.lower())
+        orig_src, orig_exists = _resolve_image_src(orig_path, embed_images=embed_images)
+        if orig_exists:
+            found_orig += 1
         else:
-            missing_local += 1
+            missing_orig += 1
+
+        clean_path = cleaned_index.get(fname.lower())
+        clean_src, clean_exists = _resolve_image_src(clean_path, embed_images=embed_images)
+        if clean_exists:
+            found_clean += 1
 
         meta = metadata_map.get(fname.lower(), {})
+        c_meta = cleaning_meta.get(fname.lower(), {})
         species = (
             _clean_str(row.get("species_name"))
             or meta.get("species_name", "")
@@ -171,8 +215,8 @@ def build_items(
             _clean_str(row.get("order_corrected") or row.get("order"))
             or meta.get("order", "")
         )
-        if not order and local_path is not None:
-            parent_name = local_path.parent.name
+        if not order and orig_path is not None:
+            parent_name = orig_path.parent.name
             if parent_name in {"Amphipoda", "Cumacea", "Isopoda", "Mysida", "Tanaidacea"}:
                 order = parent_name
 
@@ -180,24 +224,28 @@ def build_items(
             "filename": fname,
             "verdict": verdict,
             "reason": _clean_str(row.get("phase_b_reason")) or _clean_str(row.get("phase_a_flags")),
-            "phase_a_flags": _clean_str(row.get("phase_a_flags")),
             "width_px": _clean_str(row.get("width_px")),
             "height_px": _clean_str(row.get("height_px")),
             "ink_pct": _clean_str(row.get("ink_pct")),
             "species": species,
             "order": order,
-            "img_src": img_src,
-            "img_found": exists,
+            "orig_src": orig_src,
+            "orig_found": orig_exists,
+            "clean_src": clean_src,
+            "clean_found": clean_exists,
+            "clean_mode": c_meta.get("mode", ""),
+            "removed_components": c_meta.get("removed_components", ""),
         })
 
     items.sort(key=lambda it: (str(it["verdict"]), str(it["order"]), str(it["filename"]).lower()))
-    return items, found_local, missing_local
+    return items, found_orig, found_clean, missing_orig
 
 
 def render_html(
     items: Sequence[Dict[str, object]],
     report_csv: Path,
     images_dir: Path,
+    cleaned_dir: Optional[Path],
     include_all: bool,
     embed_images: bool,
 ) -> str:
@@ -208,7 +256,6 @@ def render_html(
         if v not in ordered_verdicts:
             ordered_verdicts.append(v)
 
-    # Evita quebrar </script> caso algum texto contenha a sequência literal
     items_json = json.dumps(list(items), ensure_ascii=False).replace("</", "<\\/")
     verdicts_json = json.dumps(
         [{"name": v, "count": verdict_counts[v]} for v in ordered_verdicts],
@@ -217,16 +264,17 @@ def render_html(
     mode_label = (
         "Todos os REJECT (--include-all)"
         if include_all
-        else "Vereditos recuperáveis (HIGH_INK_SOLID, SCALE_OR_CAPTION, HAS_OTHER_PARTS_OR_APPENDAGES, CUT_OFF_BODY)"
+        else "Vereditos recuperáveis"
     )
-    src_mode = "Base64 embutido" if embed_images else f"Caminho local ({images_dir})"
+    src_mode = "Base64 embutido" if embed_images else f"Local ({images_dir})"
+    clean_label = str(cleaned_dir) if cleaned_dir else "não informado"
 
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Revisão Visual da Quarentena — Peracarida VLM</title>
+  <title>Revisão Visual (Original vs. Limpa) — Peracarida VLM</title>
   <style>
     :root {{
       --bg: #f4f6f9;
@@ -234,11 +282,12 @@ def render_html(
       --text: #1f2937;
       --muted: #6b7280;
       --border: #d1d5db;
-      --ok: #16a34a;
-      --ok-bg: #dcfce7;
+      --clean: #16a34a;
+      --clean-bg: #dcfce7;
+      --orig: #2563eb;
+      --orig-bg: #dbeafe;
       --bad: #dc2626;
       --bad-bg: #fee2e2;
-      --accent: #2563eb;
     }}
     * {{ box-sizing: border-box; }}
     body {{
@@ -253,7 +302,7 @@ def render_html(
       z-index: 20;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
-      padding: 12px 18px;
+      padding: 12px 16px;
       box-shadow: 0 2px 6px rgba(0,0,0,0.05);
     }}
     .top-row {{
@@ -261,20 +310,21 @@ def render_html(
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
     }}
-    h1 {{ margin: 0; font-size: 1.15rem; }}
-    .meta {{ font-size: 0.8rem; color: var(--muted); margin-top: 2px; }}
+    h1 {{ margin: 0; font-size: 1.1rem; }}
+    .meta {{ font-size: 0.78rem; color: var(--muted); margin-top: 2px; }}
     .stats {{
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       font-weight: 600;
-      font-size: 0.9rem;
+      font-size: 0.84rem;
     }}
-    .pill-ok {{ background: var(--ok-bg); color: #166534; padding: 5px 10px; border-radius: 999px; }}
-    .pill-bad {{ background: var(--bad-bg); color: #991b1b; padding: 5px 10px; border-radius: 999px; }}
+    .pill-clean {{ background: var(--clean-bg); color: #166534; padding: 4px 10px; border-radius: 999px; }}
+    .pill-orig {{ background: var(--orig-bg); color: #1e40af; padding: 4px 10px; border-radius: 999px; }}
+    .pill-bad {{ background: var(--bad-bg); color: #991b1b; padding: 4px 10px; border-radius: 999px; }}
     .actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
     button {{
       cursor: pointer;
@@ -282,26 +332,25 @@ def render_html(
       background: var(--surface);
       color: var(--text);
       border-radius: 8px;
-      padding: 7px 12px;
-      font-size: 0.84rem;
+      padding: 6px 10px;
+      font-size: 0.8rem;
       font-weight: 600;
       transition: transform 0.05s ease, background 0.15s ease, border-color 0.15s ease;
     }}
     button:active {{ transform: scale(0.98); }}
-    .btn-export {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
-    .btn-export:hover {{ background: #1d4ed8; }}
+    .btn-export {{ background: #111827; border-color: #111827; color: #fff; }}
     .btn-clear:hover {{ background: #f3f4f6; }}
     .filters {{
-      margin-top: 10px;
+      margin-top: 9px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 6px;
     }}
     .chip {{
-      padding: 4px 10px;
+      padding: 4px 9px;
       border-radius: 999px;
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       font-weight: 600;
       border: 1px solid var(--border);
       background: #f9fafb;
@@ -312,19 +361,22 @@ def render_html(
       padding: 5px 10px;
       border: 1px solid var(--border);
       border-radius: 8px;
-      font-size: 0.82rem;
-      min-width: 220px;
+      font-size: 0.8rem;
+      min-width: 210px;
       margin-left: auto;
     }}
     main {{
-      padding: 16px 18px 40px;
-      max-width: 1600px;
+      padding: 14px 16px 40px;
+      max-width: 1700px;
       margin: 0 auto;
     }}
     .grid {{
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
       gap: 14px;
+    }}
+    @media (max-width: 520px) {{
+      .grid {{ grid-template-columns: 1fr; }}
     }}
     .card {{
       background: var(--surface);
@@ -335,15 +387,39 @@ def render_html(
       flex-direction: column;
       box-shadow: 0 1px 4px rgba(0,0,0,0.06);
     }}
-    .card.rescued {{ border-color: var(--ok); }}
-    .thumb-wrap {{
+    .card.choice-cleaned {{ border-color: var(--clean); }}
+    .card.choice-original {{ border-color: var(--orig); }}
+    .compare {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1px;
+      background: #e5e7eb;
+      border-bottom: 1px solid #e5e7eb;
+    }}
+    .pane {{
       background: #f9fafb;
-      height: 220px;
+      display: flex;
+      flex-direction: column;
+    }}
+    .pane-label {{
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+      padding: 4px 8px;
+      background: #f3f4f6;
+      border-bottom: 1px solid #e5e7eb;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }}
+    .thumb-wrap {{
+      height: 210px;
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
-      border-bottom: 1px solid #e5e7eb;
       cursor: zoom-in;
       padding: 6px;
     }}
@@ -354,43 +430,45 @@ def render_html(
     }}
     .no-img {{
       color: var(--muted);
-      font-size: 0.8rem;
+      font-size: 0.76rem;
       text-align: center;
-      padding: 12px;
+      padding: 10px;
     }}
     .body {{
       padding: 10px 12px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
       flex: 1;
     }}
+    .badge-row {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
     .badge {{
       display: inline-block;
-      align-self: flex-start;
       background: #eef2ff;
       color: #3730a3;
-      font-size: 0.72rem;
+      font-size: 0.71rem;
       font-weight: 700;
       padding: 2px 8px;
       border-radius: 999px;
     }}
-    .sp {{ font-size: 0.86rem; font-weight: 600; }}
+    .badge-sem {{ background: #fef3c7; color: #92400e; }}
+    .sp {{ font-size: 0.85rem; font-weight: 600; }}
     .fname {{
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.71rem;
+      font-size: 0.7rem;
       color: var(--muted);
       word-break: break-all;
     }}
-    .reason {{ font-size: 0.75rem; color: #4b5563; }}
+    .reason {{ font-size: 0.74rem; color: #4b5563; }}
     .btn-row {{
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1fr 1.15fr;
       gap: 6px;
       margin-top: auto;
       padding-top: 8px;
     }}
-    .btn-ok.selected {{ background: var(--ok); border-color: var(--ok); color: #fff; }}
+    .btn-clean.selected {{ background: var(--clean); border-color: var(--clean); color: #fff; }}
+    .btn-orig.selected {{ background: var(--orig); border-color: var(--orig); color: #fff; }}
     .btn-bad.selected {{ background: var(--bad); border-color: var(--bad); color: #fff; }}
     .empty {{
       text-align: center;
@@ -402,19 +480,22 @@ def render_html(
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(0,0,0,0.82);
+      background: rgba(0,0,0,0.84);
       z-index: 50;
       align-items: center;
       justify-content: center;
-      padding: 20px;
+      padding: 18px;
+      flex-direction: column;
+      gap: 8px;
     }}
     .modal.open {{ display: flex; }}
+    .modal-caption {{ color: #fff; font-size: 0.85rem; font-weight: 600; }}
     .modal img {{
       max-width: 95vw;
-      max-height: 90vh;
+      max-height: 85vh;
       background: #fff;
       border-radius: 8px;
-      padding: 8px;
+      padding: 6px;
     }}
   </style>
 </head>
@@ -422,14 +503,15 @@ def render_html(
   <header>
     <div class="top-row">
       <div>
-        <h1>Revisão Visual da Quarentena — Peracarida VLM</h1>
+        <h1>Revisão Visual da Quarentena — Original vs. Limpa (OpenCV)</h1>
         <div class="meta">
-          Gerado em {generated_at} · Fonte: <code>{report_csv.name}</code> · Imagens: {src_mode} · Filtro: {mode_label}
+          Gerado em {generated_at} · Fonte: <code>{report_csv.name}</code> · Imagens: {src_mode} · Limpas: <code>{clean_label}</code> · Filtro: {mode_label}
         </div>
       </div>
       <div class="stats">
-        <span class="pill-ok" id="statRescued">Resgatadas: 0</span>
-        <span class="pill-bad" id="statQuarantined">Em quarentena: {len(items)}</span>
+        <span class="pill-clean" id="statClean">Usar Limpa: 0</span>
+        <span class="pill-orig" id="statOrig">Usar Original: 0</span>
+        <span class="pill-bad" id="statQuarantined">Quarentena: {len(items)}</span>
       </div>
       <div class="actions">
         <button class="btn-export" id="btnExport">Exportar rescue_list.json</button>
@@ -438,8 +520,9 @@ def render_html(
     </div>
     <div class="filters" id="filterBar">
       <button class="chip active" data-verdict="ALL">Todos ({len(items)})</button>
-      <button class="chip" data-status="RESCUED">Só resgatadas</button>
-      <button class="chip" data-status="QUARANTINED">Só quarentena</button>
+      <button class="chip" data-status="cleaned">Só Limpa</button>
+      <button class="chip" data-status="original">Só Original</button>
+      <button class="chip" data-status="quarantined">Só Quarentena</button>
       <input type="search" id="searchBox" placeholder="Buscar por arquivo, espécie ou ordem..." />
     </div>
   </header>
@@ -450,18 +533,28 @@ def render_html(
   </main>
 
   <div class="modal" id="zoomModal" title="Clique para fechar">
+    <div class="modal-caption" id="zoomCaption"></div>
     <img id="zoomImg" src="" alt="Preview ampliado" />
   </div>
 
   <script>
     const ITEMS = {items_json};
     const VERDICTS = {verdicts_json};
-    const STORAGE_KEY = "peracarida_quarantine_rescue_v1";
+    const STORAGE_KEY = "peracarida_quarantine_rescue_v2";
 
-    let rescuedSet = new Set();
+    // Mapa filename -> "cleaned" | "original" (ausente = quarentena)
+    let choiceMap = {{}};
     try {{
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-      if (Array.isArray(saved)) rescuedSet = new Set(saved);
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{{}}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {{
+        choiceMap = saved;
+      }} else {{
+        // Migração opcional de versão v1 (apenas lista)
+        const v1 = JSON.parse(localStorage.getItem("peracarida_quarantine_rescue_v1") || "[]");
+        if (Array.isArray(v1)) {{
+          v1.forEach((fn) => {{ choiceMap[fn] = "original"; }});
+        }}
+      }}
     }} catch (_) {{}}
 
     let activeVerdict = "ALL";
@@ -472,20 +565,28 @@ def render_html(
     const emptyState = document.getElementById("emptyState");
     const filterBar = document.getElementById("filterBar");
     const searchBox = document.getElementById("searchBox");
-    const statRescued = document.getElementById("statRescued");
+    const statClean = document.getElementById("statClean");
+    const statOrig = document.getElementById("statOrig");
     const statQuarantined = document.getElementById("statQuarantined");
     const zoomModal = document.getElementById("zoomModal");
     const zoomImg = document.getElementById("zoomImg");
+    const zoomCaption = document.getElementById("zoomCaption");
 
     function persist() {{
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(rescuedSet).sort()));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(choiceMap));
     }}
 
     function updateCounters() {{
-      const rescuedCount = ITEMS.reduce((acc, it) => acc + (rescuedSet.has(it.filename) ? 1 : 0), 0);
-      const qCount = ITEMS.length - rescuedCount;
-      statRescued.textContent = `Resgatadas: ${{rescuedCount}}`;
-      statQuarantined.textContent = `Em quarentena: ${{qCount}}`;
+      let cClean = 0, cOrig = 0, cQ = 0;
+      for (const it of ITEMS) {{
+        const ch = choiceMap[it.filename];
+        if (ch === "cleaned") cClean++;
+        else if (ch === "original") cOrig++;
+        else cQ++;
+      }}
+      statClean.textContent = `Usar Limpa: ${{cClean}}`;
+      statOrig.textContent = `Usar Original: ${{cOrig}}`;
+      statQuarantined.textContent = `Quarentena: ${{cQ}}`;
     }}
 
     function buildVerdictChips() {{
@@ -520,9 +621,9 @@ def render_html(
       ));
     }}
 
-    function setState(filename, rescue) {{
-      if (rescue) rescuedSet.add(filename);
-      else rescuedSet.delete(filename);
+    function setChoice(filename, choice) {{
+      if (choice === "quarantined") delete choiceMap[filename];
+      else choiceMap[filename] = choice;
       persist();
       updateCounters();
       render();
@@ -532,9 +633,8 @@ def render_html(
       const q = searchQuery.trim().toLowerCase();
       const filtered = ITEMS.filter((it) => {{
         if (activeVerdict !== "ALL" && it.verdict !== activeVerdict) return false;
-        const isRescued = rescuedSet.has(it.filename);
-        if (activeStatus === "RESCUED" && !isRescued) return false;
-        if (activeStatus === "QUARANTINED" && isRescued) return false;
+        const ch = choiceMap[it.filename] || "quarantined";
+        if (activeStatus !== "ALL" && ch !== activeStatus) return false;
         if (q) {{
           const hay = `${{it.filename}} ${{it.species}} ${{it.order}} ${{it.verdict}} ${{it.reason}}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -546,40 +646,70 @@ def render_html(
       emptyState.style.display = filtered.length ? "none" : "block";
 
       for (const it of filtered) {{
-        const isRescued = rescuedSet.has(it.filename);
+        const ch = choiceMap[it.filename] || "quarantined";
         const card = document.createElement("article");
-        card.className = "card" + (isRescued ? " rescued" : "");
+        card.className = "card" + (ch === "cleaned" ? " choice-cleaned" : (ch === "original" ? " choice-original" : ""));
 
         const dims = (it.width_px && it.height_px) ? `${{it.width_px}}×${{it.height_px}} px` : "";
         const ink = it.ink_pct ? ` · tinta: ${{it.ink_pct}}%` : "";
         const metaLine = [it.order, it.species].filter(Boolean).join(" — ") || "Espécie não informada";
-        const thumbHtml = it.img_found
-          ? `<img loading="lazy" src="${{escapeHtml(it.img_src)}}" alt="${{escapeHtml(it.filename)}}" />`
-          : `<div class="no-img">PNG não encontrado localmente.<br/><code>${{escapeHtml(it.filename)}}</code></div>`;
+        const remTag = it.removed_components && Number(it.removed_components) > 0
+          ? `<span>-${{escapeHtml(it.removed_components)}} frag.</span>` : "";
+        const semBadge = it.clean_mode === "sem_preserved"
+          ? `<span class="badge badge-sem">SEM / tons preservados</span>` : "";
+
+        const origThumb = it.orig_found
+          ? `<img loading="lazy" src="${{escapeHtml(it.orig_src)}}" alt="Original ${{escapeHtml(it.filename)}}" />`
+          : `<div class="no-img">Original ausente</div>`;
+        const cleanThumb = it.clean_found
+          ? `<img loading="lazy" src="${{escapeHtml(it.clean_src)}}" alt="Limpa ${{escapeHtml(it.filename)}}" />`
+          : `<div class="no-img">Sem versão limpa</div>`;
 
         card.innerHTML = `
-          <div class="thumb-wrap">${{thumbHtml}}</div>
+          <div class="compare">
+            <div class="pane">
+              <div class="pane-label"><span>Original</span></div>
+              <div class="thumb-wrap" data-role="orig">${{origThumb}}</div>
+            </div>
+            <div class="pane">
+              <div class="pane-label"><span>Limpa (OpenCV)</span>${{remTag}}</div>
+              <div class="thumb-wrap" data-role="clean">${{cleanThumb}}</div>
+            </div>
+          </div>
           <div class="body">
-            <span class="badge">${{escapeHtml(it.verdict)}}</span>
+            <div class="badge-row">
+              <span class="badge">${{escapeHtml(it.verdict)}}</span>
+              ${{semBadge}}
+            </div>
             <div class="sp">${{escapeHtml(metaLine)}}</div>
             <div class="fname">${{escapeHtml(it.filename)}}</div>
             <div class="reason">${{escapeHtml(it.reason || "Sem detalhe adicional")}} ${{dims ? "· " + dims : ""}}${{ink}}</div>
             <div class="btn-row">
-              <button type="button" class="btn-ok ${{isRescued ? "selected" : ""}}">Resgatar (OK)</button>
-              <button type="button" class="btn-bad ${{!isRescued ? "selected" : ""}}">Manter em Quarentena</button>
+              <button type="button" class="btn-clean ${{ch === "cleaned" ? "selected" : ""}}" ${{it.clean_found ? "" : "disabled"}}>Usar Limpa</button>
+              <button type="button" class="btn-orig ${{ch === "original" ? "selected" : ""}}">Usar Original</button>
+              <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
             </div>
           </div>
         `;
 
-        const thumb = card.querySelector(".thumb-wrap");
-        if (it.img_found) {{
-          thumb.addEventListener("click", () => {{
-            zoomImg.src = it.img_src;
+        if (it.orig_found) {{
+          card.querySelector('[data-role="orig"]').addEventListener("click", () => {{
+            zoomCaption.textContent = `ORIGINAL — ${{it.filename}}`;
+            zoomImg.src = it.orig_src;
             zoomModal.classList.add("open");
           }});
         }}
-        card.querySelector(".btn-ok").addEventListener("click", () => setState(it.filename, true));
-        card.querySelector(".btn-bad").addEventListener("click", () => setState(it.filename, false));
+        if (it.clean_found) {{
+          card.querySelector('[data-role="clean"]').addEventListener("click", () => {{
+            zoomCaption.textContent = `LIMPA (OpenCV) — ${{it.filename}}`;
+            zoomImg.src = it.clean_src;
+            zoomModal.classList.add("open");
+          }});
+        }}
+
+        card.querySelector(".btn-clean").addEventListener("click", () => setChoice(it.filename, "cleaned"));
+        card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, "original"));
+        card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
         grid.appendChild(card);
       }}
     }}
@@ -595,16 +725,30 @@ def render_html(
     }});
 
     document.getElementById("btnClear").addEventListener("click", () => {{
-      if (!confirm("Limpar todas as marcações de resgate salvas no navegador?")) return;
-      rescuedSet.clear();
+      if (!confirm("Limpar todas as marcações salvas no navegador?")) return;
+      choiceMap = {{}};
       persist();
       updateCounters();
       render();
     }});
 
     document.getElementById("btnExport").addEventListener("click", () => {{
+      const rescued = [];
+      const sourceChoice = {{}};
+      for (const it of ITEMS) {{
+        const ch = choiceMap[it.filename];
+        if (ch === "cleaned" || ch === "original") {{
+          rescued.push(it.filename);
+          sourceChoice[it.filename] = ch;
+        }}
+      }}
+      rescued.sort();
+      const sortedChoice = {{}};
+      for (const fn of rescued) sortedChoice[fn] = sourceChoice[fn];
+
       const payload = {{
-        rescued_filenames: ITEMS.filter((it) => rescuedSet.has(it.filename)).map((it) => it.filename).sort(),
+        rescued_filenames: rescued,
+        source_choice: sortedChoice,
         updated_at: new Date().toISOString(),
       }};
       const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: "application/json" }});
@@ -629,7 +773,7 @@ def render_html(
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Gera review_quarantine.html (estático, 0 chamadas Gemini) para revisar PNGs barrados e exportar rescue_list.json."
+        description="Gera review_quarantine.html (Original vs. Limpa OpenCV, 0 chamadas Gemini) e exporta rescue_list.json."
     )
     parser.add_argument(
         "--report-csv",
@@ -641,7 +785,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         "--images-dir",
         type=Path,
         default=Path("work/imgs"),
-        help="Pasta local com os PNGs (ex.: work/imgs ou _dataset_vlm/imagens baixada do Drive).",
+        help="Pasta local com os PNGs originais (ex.: work/imgs ou _dataset_vlm/imagens).",
+    )
+    parser.add_argument(
+        "--cleaned-dir",
+        type=Path,
+        default=Path("visual_gate_out/cleaned_quarantine"),
+        help="Pasta com os PNGs limpos gerados por clean_quarantine_images.py.",
     )
     parser.add_argument(
         "--metadata-csv",
@@ -663,16 +813,21 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument(
         "--embed-images",
         action="store_true",
-        help="Embute os PNGs em Base64 dentro do HTML (100% portável, ideal para gerar no Colab e baixar).",
+        help="Embute os PNGs em Base64 dentro do HTML (100%% portável, ideal para tablet/Colab).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     rows = _read_csv(args.report_csv)
     image_index = _index_local_images(args.images_dir)
+    cleaned_index = _index_local_images(args.cleaned_dir)
+    cleaning_meta = _load_cleaning_report(args.cleaned_dir)
     metadata_map = _load_optional_metadata(args.metadata_csv)
-    items, found_local, missing_local = build_items(
+
+    items, found_orig, found_clean, missing_orig = build_items(
         report_rows=rows,
         image_index=image_index,
+        cleaned_index=cleaned_index,
+        cleaning_meta=cleaning_meta,
         metadata_map=metadata_map,
         include_all=bool(args.include_all),
         embed_images=bool(args.embed_images),
@@ -682,6 +837,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         items=items,
         report_csv=args.report_csv,
         images_dir=args.images_dir,
+        cleaned_dir=args.cleaned_dir if cleaned_index else None,
         include_all=bool(args.include_all),
         embed_images=bool(args.embed_images),
     )
@@ -690,14 +846,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     by_verdict = Counter(str(it["verdict"]) for it in items)
     print("=" * 68)
-    print("REVISOR HTML DA QUARENTENA GERADO (0 CHAMADAS GEMINI)")
+    print("REVISOR HTML (ORIGINAL vs. LIMPA) GERADO — 0 CHAMADAS GEMINI")
     print("=" * 68)
     print(f"Arquivo:          {args.output.resolve()}")
-    print(f"Cartões exibidos: {len(items)} (locais encontrados: {found_local} | ausentes: {missing_local})")
+    print(f"Cartões exibidos: {len(items)} (originais: {found_orig} | limpas: {found_clean} | originais ausentes: {missing_orig})")
     print(f"Vereditos:        {dict(by_verdict)}")
-    if missing_local > 0 and not image_index:
-        print(f"Aviso: pasta de imagens vazia/inexistente: {args.images_dir}")
-    print("Abra o arquivo direto no navegador para revisar e exportar rescue_list.json.")
+    print("Abra o arquivo no navegador para revisar e exportar rescue_list.json.")
     print("=" * 68)
     return 0
 
