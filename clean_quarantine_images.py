@@ -152,10 +152,11 @@ def _recrop_from_pdf(
     pdf_path: Path,
     page_number: int,
     box_2d_raw: Sequence[float],
-    padding_ratio: float = 0.25,
+    padding_ratio: float = 0.50,
+    long_axis_padding: float = 0.60,
     dpi: int = 300,
 ) -> Optional[np.ndarray]:
-    """Reabre o PDF original, expande a bbox (+padding_ratio) e renderiza em RGB."""
+    """Reabre o PDF original, expande a bbox (+50% cada lado / +60% no eixo longo) e renderiza em RGB."""
     if fitz is None or not pdf_path.is_file():
         return None
     doc = fitz.open(str(pdf_path))
@@ -176,8 +177,12 @@ def _recrop_from_pdf(
 
         bw = rx2 - rx1
         bh = ry2 - ry1
-        pad_x = bw * float(padding_ratio)
-        pad_y = bh * float(padding_ratio)
+        if bw >= bh:
+            pad_x = bw * float(long_axis_padding)
+            pad_y = bh * float(padding_ratio)
+        else:
+            pad_x = bw * float(padding_ratio)
+            pad_y = bh * float(long_axis_padding)
 
         nx1 = max(0, int(round(rx1 - pad_x)))
         ny1 = max(0, int(round(ry1 - pad_y)))
@@ -430,13 +435,15 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--report-csv", type=Path, default=Path("visual_gate_out/visual_gate_report.csv"))
     parser.add_argument("--images-dir", type=Path, default=Path("work/imgs"))
     parser.add_argument("--output-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine"))
+    parser.add_argument("--raw-recrop-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine_raw"), help="Pasta onde os re-crops brutos (sem máscara OpenCV) de CUT_OFF_BODY são salvos.")
     parser.add_argument("--include-all", action="store_true", help="Inclui todos os REJECT (inclusive NON_WHOLE_BODY_LABEL).")
     parser.add_argument("--kernel-size", type=int, default=7, help="Kernel morfológico (ex.: 5, 7 ou 9).")
     parser.add_argument("--crop-margin-px", type=int, default=16, help="Margem branca final do tight crop (12–20px).")
-    parser.add_argument("--recrop-cutoff", action="store_true", help="Reabre apenas os PDFs de CUT_OFF_BODY e re-recorta com padding extra.")
+    parser.add_argument("--recrop-cutoff", action="store_true", help="Reabre apenas os PDFs de CUT_OFF_BODY e re-recorta com padding amplo adaptativo.")
     parser.add_argument("--checkpoint", type=Path, default=None, help="Checkpoint JSON (com img_records e box_2d_raw) para --recrop-cutoff.")
     parser.add_argument("--pdf-dir", type=Path, default=Path("work/pdfs"), help="Pasta com os PDFs originais para --recrop-cutoff.")
-    parser.add_argument("--recrop-padding", type=float, default=0.25, help="Padding extra na largura/altura (padrão: 0.25 = +25%%).")
+    parser.add_argument("--recrop-padding", type=float, default=0.50, help="Padding extra em cada lado no eixo curto (padrão: 0.50 = +50%%).")
+    parser.add_argument("--recrop-long-axis-padding", type=float, default=0.60, help="Padding extra em cada lado no eixo mais longo (padrão: 0.60 = +60%%).")
     parser.add_argument("--recrop-dpi", type=int, default=300, help="Resolução de renderização no re-crop (padrão: 300 DPI).")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -450,7 +457,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     if args.recrop_cutoff:
         ckpt_lookup = _load_checkpoint_img_lookup(args.checkpoint)
         pdf_index = _index_pdfs(args.pdf_dir)
-        print(f"🔎 Re-crop CUT_OFF_BODY ativo: {len(ckpt_lookup)} registros no checkpoint | {len(pdf_index)} PDFs em {args.pdf_dir}")
+        print(
+            f"🔎 Re-crop CUT_OFF_BODY ativo: {len(ckpt_lookup)} registros no checkpoint | "
+            f"{len(pdf_index)} PDFs em {args.pdf_dir} | "
+            f"padding=+{int(args.recrop_padding * 100)}% / +{int(args.recrop_long_axis_padding * 100)}% eixo longo | "
+            f"raw_out={args.raw_recrop_dir}"
+        )
 
     seen: Set[str] = set()
     targets: List[Tuple[str, str, Path]] = []
@@ -480,6 +492,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     report_out: List[Dict[str, object]] = []
     modes: Counter[str] = Counter()
+    recrop_status_counts: Counter[str] = Counter()
     total_comps = 0
     total_bars = 0
     total_pixels = 0
@@ -488,33 +501,65 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     recropped_count = 0
 
     for idx, (fname, verdict, src) in enumerate(targets, 1):
+        with Image.open(src) as im_orig:
+            orig_w, orig_h = im_orig.size
+            orig_size_str = f"{orig_w}x{orig_h}"
+            orig_rgb = np.array(im_orig.convert("RGB"), dtype=np.uint8)
+
         recropped = False
-        rgb_in: Optional[np.ndarray] = None
+        recrop_status = "N/A"
+        raw_recrop_size = ""
+        rgb_in = orig_rgb
+
         if args.recrop_cutoff and verdict == "CUT_OFF_BODY":
             meta = ckpt_lookup.get(fname.lower())
-            if meta:
-                pdf_path = pdf_index.get(str(meta["pdf_file"]).lower())
-                if pdf_path is not None:
-                    rgb_in = _recrop_from_pdf(
+            if not meta:
+                recrop_status = "RECROP_SKIP_NOT_IN_CHECKPOINT"
+                print(f"  ⚠️ RECROP_SKIP_NOT_IN_CHECKPOINT | {fname}")
+            else:
+                pdf_name = str(meta["pdf_file"])
+                pdf_path = pdf_index.get(pdf_name.lower())
+                if pdf_path is None:
+                    recrop_status = "RECROP_SKIP_PDF_MISSING"
+                    print(f"  ⚠️ RECROP_SKIP_PDF_MISSING | {fname} | pdf={pdf_name}")
+                else:
+                    recrop_arr = _recrop_from_pdf(
                         pdf_path=pdf_path,
                         page_number=int(meta["page_number"]),
                         box_2d_raw=meta["box_2d_raw"],  # type: ignore[arg-type]
                         padding_ratio=args.recrop_padding,
+                        long_axis_padding=args.recrop_long_axis_padding,
                         dpi=args.recrop_dpi,
                     )
-                    if rgb_in is not None:
+                    if recrop_arr is not None:
+                        rgb_in = recrop_arr
                         recropped = True
+                        recrop_status = "RECROP_OK"
                         recropped_count += 1
-
-        if rgb_in is None:
-            with Image.open(src) as im:
-                rgb_in = np.array(im.convert("RGB"), dtype=np.uint8)
+                        raw_recrop_size = f"{recrop_arr.shape[1]}x{recrop_arr.shape[0]}"
+                        if not args.dry_run:
+                            args.raw_recrop_dir.mkdir(parents=True, exist_ok=True)
+                            Image.fromarray(recrop_arr, mode="RGB").save(
+                                args.raw_recrop_dir / fname, format="PNG", optimize=True
+                            )
+                    else:
+                        recrop_status = "RECROP_SKIP_RENDER_ERROR"
+                        print(f"  ⚠️ RECROP_SKIP_RENDER_ERROR | {fname} | pdf={pdf_name} p.{meta['page_number']}")
+            recrop_status_counts[recrop_status] += 1
 
         cleaned, mode, other_comps, removed_bars, removed_px, removed_pct = clean_array_preserve_interior(
             rgb_in,
             kernel_size=args.kernel_size,
             crop_margin_px=args.crop_margin_px,
         )
+        clean_size_str = f"{cleaned.shape[1]}x{cleaned.shape[0]}"
+
+        if args.recrop_cutoff and verdict == "CUT_OFF_BODY" and recrop_status == "RECROP_OK":
+            print(
+                f"  ✅ RECROP_OK | {fname} | old={orig_size_str} -> raw={raw_recrop_size} -> "
+                f"clean={clean_size_str} (tinta_removida={removed_pct:.1f}%)"
+            )
+
         dst = args.output_dir / fname
         if not args.dry_run:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -533,11 +578,14 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             "verdict": verdict,
             "mode": mode,
             "recropped_cutoff": "SIM" if recropped else "NÃO",
+            "recrop_status": recrop_status,
+            "orig_size": orig_size_str,
+            "raw_recrop_size": raw_recrop_size,
             "removed_components": other_comps,
             "removed_bars": removed_bars,
             "removed_pixels": removed_px,
             "removed_area_pct": round(removed_pct, 2),
-            "output_size": f"{cleaned.shape[1]}x{cleaned.shape[0]}",
+            "output_size": clean_size_str,
             "output_path": str(dst),
         })
         if idx % 50 == 0 or idx == len(targets):
@@ -553,6 +601,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 "verdict",
                 "mode",
                 "recropped_cutoff",
+                "recrop_status",
+                "orig_size",
+                "raw_recrop_size",
                 "removed_components",
                 "removed_bars",
                 "removed_pixels",
@@ -572,7 +623,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     print("LIMPEZA CONCLUÍDA — INTERIOR 100% PROTEGIDO (0 CHAMADAS GEMINI)")
     print("=" * 68)
     print(f"Processadas: {len(targets)} | Modos: {dict(modes)}")
-    print(f"CUT_OFF_BODY re-recortados do PDF (+{int(args.recrop_padding * 100)}%): {recropped_count}")
+    if args.recrop_cutoff:
+        print(f"Status CUT_OFF_BODY: {dict(recrop_status_counts)}")
+        print(f"Re-crops brutos salvos em: {args.raw_recrop_dir} ({recropped_count})")
     print(f"Contornos externos removidos:       {total_comps} (média: {avg_comps:.1f} / img limpa)")
     print(f"Barras de escala explícitas:        {total_bars}")
     print(f"Pixels de tinta removidos (fora):   {total_pixels:,} (média: {avg_px:,.0f} px / img | {avg_pct:.1f}%)")

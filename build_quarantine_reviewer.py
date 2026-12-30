@@ -170,14 +170,17 @@ def build_items(
     metadata_map: Dict[str, Dict[str, str]],
     include_all: bool,
     embed_images: bool,
-) -> Tuple[List[Dict[str, object]], int, int, int]:
+    raw_recrop_index: Optional[Dict[str, Path]] = None,
+) -> Tuple[List[Dict[str, object]], int, int, int, int]:
     """Filtra registros rejeitados e prepara lista de cartões lado a lado."""
     recoverable: Set[str] = set(DEFAULT_RECOVERABLE_VERDICTS)
     items: List[Dict[str, object]] = []
     seen: Set[str] = set()
     found_orig = 0
     found_clean = 0
+    found_raw_recrop = 0
     missing_orig = 0
+    r_index = raw_recrop_index or {}
 
     for row in report_rows:
         status = _clean_str(row.get("final_status")).upper()
@@ -203,6 +206,14 @@ def build_items(
         clean_src, clean_exists = _resolve_image_src(clean_path, embed_images=embed_images)
         if clean_exists:
             found_clean += 1
+
+        raw_recrop_src = ""
+        raw_recrop_exists = False
+        if verdict == "CUT_OFF_BODY":
+            rr_path = r_index.get(fname.lower())
+            raw_recrop_src, raw_recrop_exists = _resolve_image_src(rr_path, embed_images=embed_images)
+            if raw_recrop_exists:
+                found_raw_recrop += 1
 
         meta = metadata_map.get(fname.lower(), {})
         c_meta = cleaning_meta.get(fname.lower(), {})
@@ -233,11 +244,14 @@ def build_items(
             "orig_found": orig_exists,
             "clean_src": clean_src,
             "clean_found": clean_exists,
+            "raw_recrop_src": raw_recrop_src,
+            "raw_recrop_found": raw_recrop_exists,
             "clean_mode": c_meta.get("mode", ""),
             "removed_components": c_meta.get("removed_components", ""),
         })
 
     items.sort(key=lambda it: (str(it["verdict"]), str(it["order"]), str(it["filename"]).lower()))
+    return items, found_orig, found_clean, found_raw_recrop, missing_orig
     return items, found_orig, found_clean, missing_orig
 
 
@@ -581,11 +595,11 @@ def render_html(
       for (const it of ITEMS) {{
         const ch = choiceMap[it.filename];
         if (ch === "cleaned") cClean++;
-        else if (ch === "original") cOrig++;
+        else if (ch === "original" || ch === "recropped_raw") cOrig++;
         else cQ++;
       }}
       statClean.textContent = `Usar Limpa: ${{cClean}}`;
-      statOrig.textContent = `Usar Original: ${{cOrig}}`;
+      statOrig.textContent = `Usar Original/Bruta: ${{cOrig}}`;
       statQuarantined.textContent = `Quarentena: ${{cQ}}`;
     }}
 
@@ -634,7 +648,13 @@ def render_html(
       const filtered = ITEMS.filter((it) => {{
         if (activeVerdict !== "ALL" && it.verdict !== activeVerdict) return false;
         const ch = choiceMap[it.filename] || "quarantined";
-        if (activeStatus !== "ALL" && ch !== activeStatus) return false;
+        if (activeStatus !== "ALL") {{
+          if (activeStatus === "original") {{
+            if (ch !== "original" && ch !== "recropped_raw") return false;
+          }} else if (ch !== activeStatus) {{
+            return false;
+          }}
+        }}
         if (q) {{
           const hay = `${{it.filename}} ${{it.species}} ${{it.order}} ${{it.verdict}} ${{it.reason}}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -647,8 +667,15 @@ def render_html(
 
       for (const it of filtered) {{
         const ch = choiceMap[it.filename] || "quarantined";
+        const useRawRecrop = it.verdict === "CUT_OFF_BODY" && it.raw_recrop_found;
+        const leftChoiceKey = useRawRecrop ? "recropped_raw" : "original";
+        const leftLabel = useRawRecrop ? "Re-crop Bruto (PDF +50%/60%)" : "Original";
+        const leftBtnLabel = useRawRecrop ? "Usar Re-crop Bruto" : "Usar Original";
+        const leftSrc = useRawRecrop ? it.raw_recrop_src : it.orig_src;
+        const leftFound = useRawRecrop ? it.raw_recrop_found : it.orig_found;
+
         const card = document.createElement("article");
-        card.className = "card" + (ch === "cleaned" ? " choice-cleaned" : (ch === "original" ? " choice-original" : ""));
+        card.className = "card" + (ch === "cleaned" ? " choice-cleaned" : ((ch === "original" || ch === "recropped_raw") ? " choice-original" : ""));
 
         const dims = (it.width_px && it.height_px) ? `${{it.width_px}}×${{it.height_px}} px` : "";
         const ink = it.ink_pct ? ` · tinta: ${{it.ink_pct}}%` : "";
@@ -657,9 +684,11 @@ def render_html(
           ? `<span>-${{escapeHtml(it.removed_components)}} frag.</span>` : "";
         const semBadge = it.clean_mode === "sem_preserved"
           ? `<span class="badge badge-sem">SEM / tons preservados</span>` : "";
+        const rawBadge = useRawRecrop
+          ? `<span class="badge" style="background:#dbeafe;color:#1e40af;">Re-crop bruto disponível</span>` : "";
 
-        const origThumb = it.orig_found
-          ? `<img loading="lazy" src="${{escapeHtml(it.orig_src)}}" alt="Original ${{escapeHtml(it.filename)}}" />`
+        const leftThumb = leftFound
+          ? `<img loading="lazy" src="${{escapeHtml(leftSrc)}}" alt="${{escapeHtml(leftLabel)}} ${{escapeHtml(it.filename)}}" />`
           : `<div class="no-img">Original ausente</div>`;
         const cleanThumb = it.clean_found
           ? `<img loading="lazy" src="${{escapeHtml(it.clean_src)}}" alt="Limpa ${{escapeHtml(it.filename)}}" />`
@@ -668,8 +697,8 @@ def render_html(
         card.innerHTML = `
           <div class="compare">
             <div class="pane">
-              <div class="pane-label"><span>Original</span></div>
-              <div class="thumb-wrap" data-role="orig">${{origThumb}}</div>
+              <div class="pane-label"><span>${{escapeHtml(leftLabel)}}</span></div>
+              <div class="thumb-wrap" data-role="orig">${{leftThumb}}</div>
             </div>
             <div class="pane">
               <div class="pane-label"><span>Limpa (OpenCV)</span>${{remTag}}</div>
@@ -680,22 +709,23 @@ def render_html(
             <div class="badge-row">
               <span class="badge">${{escapeHtml(it.verdict)}}</span>
               ${{semBadge}}
+              ${{rawBadge}}
             </div>
             <div class="sp">${{escapeHtml(metaLine)}}</div>
             <div class="fname">${{escapeHtml(it.filename)}}</div>
             <div class="reason">${{escapeHtml(it.reason || "Sem detalhe adicional")}} ${{dims ? "· " + dims : ""}}${{ink}}</div>
             <div class="btn-row">
               <button type="button" class="btn-clean ${{ch === "cleaned" ? "selected" : ""}}" ${{it.clean_found ? "" : "disabled"}}>Usar Limpa</button>
-              <button type="button" class="btn-orig ${{ch === "original" ? "selected" : ""}}">Usar Original</button>
+              <button type="button" class="btn-orig ${{ch === leftChoiceKey ? "selected" : ""}}">${{escapeHtml(leftBtnLabel)}}</button>
               <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
             </div>
           </div>
         `;
 
-        if (it.orig_found) {{
+        if (leftFound) {{
           card.querySelector('[data-role="orig"]').addEventListener("click", () => {{
-            zoomCaption.textContent = `ORIGINAL — ${{it.filename}}`;
-            zoomImg.src = it.orig_src;
+            zoomCaption.textContent = `${{leftLabel.toUpperCase()}} — ${{it.filename}}`;
+            zoomImg.src = leftSrc;
             zoomModal.classList.add("open");
           }});
         }}
@@ -708,7 +738,7 @@ def render_html(
         }}
 
         card.querySelector(".btn-clean").addEventListener("click", () => setChoice(it.filename, "cleaned"));
-        card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, "original"));
+        card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, leftChoiceKey));
         card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
         grid.appendChild(card);
       }}
@@ -737,7 +767,7 @@ def render_html(
       const sourceChoice = {{}};
       for (const it of ITEMS) {{
         const ch = choiceMap[it.filename];
-        if (ch === "cleaned" || ch === "original") {{
+        if (ch === "cleaned" || ch === "original" || ch === "recropped_raw") {{
           rescued.push(it.filename);
           sourceChoice[it.filename] = ch;
         }}
@@ -773,7 +803,7 @@ def render_html(
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Gera review_quarantine.html (Original vs. Limpa OpenCV, 0 chamadas Gemini) e exporta rescue_list.json."
+        description="Gera review_quarantine.html (Original/Re-crop Bruto vs. Limpa OpenCV, 0 chamadas Gemini) e exporta rescue_list.json."
     )
     parser.add_argument(
         "--report-csv",
@@ -792,6 +822,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         type=Path,
         default=Path("visual_gate_out/cleaned_quarantine"),
         help="Pasta com os PNGs limpos gerados por clean_quarantine_images.py.",
+    )
+    parser.add_argument(
+        "--raw-recrop-dir",
+        type=Path,
+        default=Path("visual_gate_out/cleaned_quarantine_raw"),
+        help="Pasta com os re-crops brutos (sem máscara OpenCV) dos arquivos CUT_OFF_BODY.",
     )
     parser.add_argument(
         "--metadata-csv",
@@ -820,10 +856,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     rows = _read_csv(args.report_csv)
     image_index = _index_local_images(args.images_dir)
     cleaned_index = _index_local_images(args.cleaned_dir)
+    raw_recrop_index = _index_local_images(args.raw_recrop_dir)
     cleaning_meta = _load_cleaning_report(args.cleaned_dir)
     metadata_map = _load_optional_metadata(args.metadata_csv)
 
-    items, found_orig, found_clean, missing_orig = build_items(
+    items, found_orig, found_clean, found_raw_recrop, missing_orig = build_items(
         report_rows=rows,
         image_index=image_index,
         cleaned_index=cleaned_index,
@@ -831,6 +868,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         metadata_map=metadata_map,
         include_all=bool(args.include_all),
         embed_images=bool(args.embed_images),
+        raw_recrop_index=raw_recrop_index,
     )
 
     html_doc = render_html(
@@ -846,10 +884,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     by_verdict = Counter(str(it["verdict"]) for it in items)
     print("=" * 68)
-    print("REVISOR HTML (ORIGINAL vs. LIMPA) GERADO — 0 CHAMADAS GEMINI")
+    print("REVISOR HTML (ORIGINAL / RE-CROP BRUTO vs. LIMPA) — 0 GEMINI")
     print("=" * 68)
     print(f"Arquivo:          {args.output.resolve()}")
-    print(f"Cartões exibidos: {len(items)} (originais: {found_orig} | limpas: {found_clean} | originais ausentes: {missing_orig})")
+    print(f"Cartões exibidos: {len(items)} (originais: {found_orig} | limpas: {found_clean} | recrops brutos CUT_OFF_BODY: {found_raw_recrop} | ausentes: {missing_orig})")
     print(f"Vereditos:        {dict(by_verdict)}")
     print("Abra o arquivo no navegador para revisar e exportar rescue_list.json.")
     print("=" * 68)
