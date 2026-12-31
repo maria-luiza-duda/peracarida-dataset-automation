@@ -780,10 +780,15 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--kernel-size", type=int, default=9, help="Kernel morfológico auxiliar (cópia de máscara) para line_drawing (padrão: 9).")
     parser.add_argument("--crop-margin-px", type=int, default=14, help="Margem branca final do tight crop (12–16px).")
     parser.add_argument("--recrop-cutoff", action="store_true")
+    parser.add_argument(
+        "--generous-raw-only",
+        action="store_true",
+        help="Re-extrai TODAS as pendentes do PDF (300 DPI) com margem ampla e ZERO tight crop / limpeza destrutiva (acabamento manual no pincel).",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--pdf-dir", type=Path, default=Path("work/pdfs"))
-    parser.add_argument("--recrop-padding", type=float, default=0.50)
-    parser.add_argument("--recrop-long-axis-padding", type=float, default=0.60)
+    parser.add_argument("--recrop-padding", type=float, default=0.65)
+    parser.add_argument("--recrop-long-axis-padding", type=float, default=0.80)
     parser.add_argument("--recrop-dpi", type=int, default=300)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -806,7 +811,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     ckpt_lookup: Dict[str, Dict[str, object]] = {}
     pdf_index: Dict[str, Path] = {}
-    if args.recrop_cutoff:
+    if args.recrop_cutoff or args.generous_raw_only:
         ckpt_lookup = _load_checkpoint_img_lookup(args.checkpoint)
         pdf_index = _index_pdfs(args.pdf_dir)
 
@@ -849,12 +854,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         targets.append((fname, verdict, src))
 
     engine = f"OpenCV {cv2.__version__}" if cv2 is not None else "NumPy fallback"
+    mode_desc = (
+        f"GENEROUS_RAW_ONLY (+{int(args.recrop_padding*100)}% / +{int(args.recrop_long_axis_padding*100)}% eixo longo, {args.recrop_dpi} DPI, ZERO tight crop)"
+        if args.generous_raw_only
+        else f"Pipeline A/B | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
+    )
     print(
-        f"🧼 Pipeline A/B ativo: {len(targets)} PNG(s) pendentes | "
+        f"🧼 Modo ativo: {mode_desc} | {len(targets)} PNG(s) pendentes | "
         f"pulados (rescued_filenames): {skipped_rescued} | "
         f"pulados (rejected_filenames): {skipped_rejected} | "
-        f"purgados da saída: {purged_rejected} | "
-        f"motor: {engine} | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
+        f"purgados da saída: {purged_rejected} | motor: {engine}"
     )
 
     report_out: List[Dict[str, object]] = []
@@ -878,7 +887,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         raw_recrop_size = ""
         rgb_in = orig_rgb
 
-        if args.recrop_cutoff and verdict == "CUT_OFF_BODY":
+        should_recrop = args.generous_raw_only or (args.recrop_cutoff and verdict == "CUT_OFF_BODY")
+        if should_recrop:
             meta = ckpt_lookup.get(fname.lower())
             if not meta:
                 recrop_status = "RECROP_SKIP_NOT_IN_CHECKPOINT"
@@ -903,7 +913,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                         recropped = True
                         recrop_status = "RECROP_OK"
                         raw_recrop_size = f"{recrop_arr.shape[1]}x{recrop_arr.shape[0]}"
-                        if not args.dry_run:
+                        if not args.dry_run and (args.generous_raw_only or verdict == "CUT_OFF_BODY"):
                             args.raw_recrop_dir.mkdir(parents=True, exist_ok=True)
                             Image.fromarray(recrop_arr, mode="RGB").save(
                                 args.raw_recrop_dir / fname, format="PNG", optimize=True
@@ -917,7 +927,18 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         junk_counts[junk_flag] += 1
 
         modality = _detect_modality(rgb_in)
-        if modality == "photo_or_sem":
+        if args.generous_raw_only:
+            # ZERO tight crop, ZERO limpeza destrutiva: preserva 100% dos pixels para acabamento no pincel
+            res = {
+                "image": rgb_in,
+                "mode": f"{modality}_raw_generous",
+                "removed_components": 0,
+                "removed_bars": 0,
+                "removed_letters": 0,
+                "removed_pixels": 0,
+                "removed_area_pct": 0.0,
+            }
+        elif modality == "photo_or_sem":
             res = _clean_photo_or_sem(rgb_in)
         else:
             res = _clean_line_drawing(rgb_in, kernel_size=args.kernel_size, crop_margin_px=args.crop_margin_px)
