@@ -459,9 +459,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             # Compatibilidade com CSV legado sem coluna completeness_tier
             incomplete.append(r)
 
+    priority_orders = {"AMPHIPODA", "CUMACEA", "ISOPODA"}
     incomplete.sort(
         key=lambda r: (
             0 if (r.get("completeness_tier") or "").strip().upper() == "TIER_3_BRONZE_INCOMPLETE" else 1,
+            0 if (
+                (r.get("missing_reason") or "").strip().upper() == "CANDIDATE_EXTRACTION_LOSS"
+                and (r.get("order") or "").strip().upper() in priority_orders
+            ) else (
+                1 if (r.get("missing_reason") or "").strip().upper() == "CANDIDATE_EXTRACTION_LOSS" else 2
+            ),
             _PRIORITY_ORDER.get((r.get("missing_summary") or "").strip(), 9),
         )
     )
