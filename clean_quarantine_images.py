@@ -588,6 +588,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     seen: Set[str] = set()
     targets: List[Tuple[str, str, Path]] = []
+    skipped_rescued = 0
     skipped_rejected = 0
     missing = 0
     for row in rows:
@@ -600,16 +601,19 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         if low in seen:
             continue
 
-        is_rescued = low in rescued_lower
-        if not is_rescued:
-            if status != "REJECT":
-                continue
-            if not args.include_all and verdict not in recoverable:
-                continue
-
+        # Trava de segurança: nunca reprocessar arquivos já aprovados (rescued) ou descartados (rejected)
+        if low in rescued_lower:
+            skipped_rescued += 1
+            seen.add(low)
+            continue
         if low in rejected_lower:
             skipped_rejected += 1
             seen.add(low)
+            continue
+
+        if status != "REJECT":
+            continue
+        if not args.include_all and verdict not in recoverable:
             continue
 
         src = image_index.get(low)
@@ -622,8 +626,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     engine = f"OpenCV {cv2.__version__}" if cv2 is not None else "NumPy fallback"
     print(
-        f"🧼 Pipeline A/B ativo: {len(targets)} PNG(s) | pulados (rejected_filenames): {skipped_rejected} "
-        f"| rescued_filenames: {len(rescued_lower)} | motor: {engine} | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
+        f"🧼 Pipeline A/B ativo: {len(targets)} PNG(s) pendentes | "
+        f"pulados (rescued_filenames): {skipped_rescued} | "
+        f"pulados (rejected_filenames): {skipped_rejected} | "
+        f"motor: {engine} | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
     )
 
     report_out: List[Dict[str, object]] = []

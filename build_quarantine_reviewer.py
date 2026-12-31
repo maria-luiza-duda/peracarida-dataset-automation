@@ -521,6 +521,13 @@ def render_html(
     .btn-bad.selected {{ background: var(--bad); border-color: var(--bad); color: #fff; }}
     .btn-reject {{ background: #f3f4f6; border-color: #4b5563; color: #111827; }}
     .btn-reject.selected {{ background: #111827; border-color: #111827; color: #fff; }}
+    .btn-edit {{
+      grid-column: 1 / -1;
+      background: #fefce8;
+      border-color: #ca8a04;
+      color: #854d0e;
+    }}
+    .btn-edit:hover {{ background: #fef08a; }}
     .card.choice-rejected {{ border-color: #374151; opacity: 0.72; }}
     .pill-reject {{ background: #1f2937; color: #f9fafb; padding: 4px 10px; border-radius: 999px; }}
     .empty {{
@@ -550,21 +557,72 @@ def render_html(
       border-radius: 8px;
       padding: 6px;
     }}
+    .editor-box {{
+      background: #ffffff;
+      color: var(--text);
+      border-radius: 12px;
+      max-width: 96vw;
+      max-height: 94vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.35);
+    }}
+    .editor-toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      background: #f3f4f6;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.8rem;
+    }}
+    .editor-toolbar .active-tool {{
+      background: #111827;
+      border-color: #111827;
+      color: #fff;
+    }}
+    .editor-swatch {{
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 1px solid #9ca3af;
+      display: inline-block;
+      vertical-align: middle;
+    }}
+    .editor-canvas-wrap {{
+      overflow: auto;
+      padding: 12px;
+      background: #e5e7eb;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      max-height: 76vh;
+    }}
+    #brushCanvas {{
+      background: #fff;
+      border: 1px solid #9ca3af;
+      cursor: crosshair;
+      touch-action: none;
+      max-width: 90vw;
+      height: auto;
+    }}
   </style>
 </head>
 <body>
   <header>
     <div class="top-row">
       <div>
-        <h1>Revisão Visual da Quarentena — Original vs. Limpa (OpenCV)</h1>
+        <h1>Revisão Visual da Quarentena — Fila Pendente + Editor</h1>
         <div class="meta">
-          Gerado em {generated_at} · Fonte: <code>{report_csv.name}</code> · Imagens: {src_mode} · Limpas: <code>{clean_label}</code> · Filtro: {mode_label}
+          Gerado em {generated_at} · Fonte: <code>{report_csv.name}</code> · Imagens: {src_mode} · Limpas: <code>{clean_label}</code> · Padrão: apenas pendentes
         </div>
       </div>
       <div class="stats">
         <span class="pill-clean" id="statClean">Usar Limpa: 0</span>
         <span class="pill-orig" id="statOrig">Usar Original/Bruta: 0</span>
-        <span class="pill-bad" id="statQuarantined">Quarentena: {len(items)}</span>
+        <span class="pill-bad" id="statQuarantined">Pendentes: {len(items)}</span>
         <span class="pill-reject" id="statRejected">Descartados: 0</span>
       </div>
       <div class="actions">
@@ -573,10 +631,9 @@ def render_html(
       </div>
     </div>
     <div class="filters" id="filterBar">
-      <button class="chip active" data-verdict="ALL">Todos ({len(items)})</button>
-      <button class="chip" data-status="cleaned">Só Limpa</button>
-      <button class="chip" data-status="original">Só Original</button>
-      <button class="chip" data-status="quarantined">Só Quarentena</button>
+      <button class="chip active" data-verdict="ALL">Todos vereditos ({len(items)})</button>
+      <button class="chip active" data-toggle="approved" id="toggleApproved" style="display:none;"></button>
+      <button class="chip" data-status="approved">Mostrar aprovadas</button>
       <button class="chip" data-status="rejected">Mostrar descartados</button>
       <input type="search" id="searchBox" placeholder="Buscar por arquivo, espécie ou ordem..." />
     </div>
@@ -584,12 +641,30 @@ def render_html(
 
   <main>
     <div class="grid" id="cardGrid"></div>
-    <div class="empty" id="emptyState" style="display:none;">Nenhum recorte corresponde ao filtro atual.</div>
+    <div class="empty" id="emptyState" style="display:none;">Nenhum recorte pendente corresponde ao filtro atual.</div>
   </main>
 
   <div class="modal" id="zoomModal" title="Clique para fechar">
     <div class="modal-caption" id="zoomCaption"></div>
     <img id="zoomImg" src="" alt="Preview ampliado" />
+  </div>
+
+  <div class="modal" id="brushModal">
+    <div class="editor-box">
+      <div class="editor-toolbar">
+        <strong id="editorTitle">Editar (Pincel)</strong>
+        <button type="button" id="toolBrush" class="active-tool">Pincel</button>
+        <button type="button" id="toolEyedrop">Conta-gotas</button>
+        <span class="editor-swatch" id="colorSwatch" style="background:#ffffff" title="Cor ativa"></span>
+        <label>Tamanho: <input type="range" id="brushSize" min="2" max="60" value="14" /> <span id="brushSizeVal">14px</span></label>
+        <button type="button" id="btnUndo">Desfazer (Ctrl+Z)</button>
+        <button type="button" id="btnSaveEdit" class="btn-export">Salvar PNG editado</button>
+        <button type="button" id="btnCloseEdit">Fechar</button>
+      </div>
+      <div class="editor-canvas-wrap">
+        <canvas id="brushCanvas"></canvas>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -648,7 +723,7 @@ def render_html(
       }}
       statClean.textContent = `Usar Limpa: ${{cClean}}`;
       statOrig.textContent = `Usar Original/Bruta: ${{cOrig}}`;
-      statQuarantined.textContent = `Quarentena: ${{cQ}}`;
+      statQuarantined.textContent = `Pendentes: ${{cQ}}`;
       statRejected.textContent = `Descartados: ${{cRej}}`;
     }}
 
@@ -692,18 +767,154 @@ def render_html(
       render();
     }}
 
+    // Estado do editor de pincel (HTML5 canvas)
+    const brushModal = document.getElementById("brushModal");
+    const brushCanvas = document.getElementById("brushCanvas");
+    const brushCtx = brushCanvas.getContext("2d", {{ willReadFrequently: true }});
+    const editorTitle = document.getElementById("editorTitle");
+    const toolBrush = document.getElementById("toolBrush");
+    const toolEyedrop = document.getElementById("toolEyedrop");
+    const colorSwatch = document.getElementById("colorSwatch");
+    const brushSizeInput = document.getElementById("brushSize");
+    const brushSizeVal = document.getElementById("brushSizeVal");
+    let activeEditItem = null;
+    let editorTool = "brush";
+    let brushColor = "#ffffff";
+    let isDrawing = false;
+    let undoStack = [];
+    const editedFilenames = new Set();
+
+    function setEditorTool(t) {{
+      editorTool = t;
+      toolBrush.classList.toggle("active-tool", t === "brush");
+      toolEyedrop.classList.toggle("active-tool", t === "eyedrop");
+    }}
+
+    function openBrushEditor(item) {{
+      const src = item.clean_found ? item.clean_src : (item.raw_recrop_found ? item.raw_recrop_src : item.orig_src);
+      if (!src) return;
+      activeEditItem = item;
+      editorTitle.textContent = `Editar: ${{item.filename}}`;
+      undoStack = [];
+      // Branco para line_drawing; conta-gotas sugerido para photo_or_sem
+      if (item.clean_mode === "photo_or_sem" || item.clean_mode === "sem_preserved") {{
+        brushColor = "#808080";
+        setEditorTool("eyedrop");
+      }} else {{
+        brushColor = "#ffffff";
+        setEditorTool("brush");
+      }}
+      colorSwatch.style.background = brushColor;
+
+      const img = new Image();
+      img.onload = () => {{
+        brushCanvas.width = img.naturalWidth || img.width;
+        brushCanvas.height = img.naturalHeight || img.height;
+        brushCtx.clearRect(0, 0, brushCanvas.width, brushCanvas.height);
+        brushCtx.drawImage(img, 0, 0);
+        brushModal.classList.add("open");
+      }};
+      img.src = src;
+    }}
+
+    function canvasPos(ev) {{
+      const rect = brushCanvas.getBoundingClientRect();
+      return {{
+        x: (ev.clientX - rect.left) * (brushCanvas.width / rect.width),
+        y: (ev.clientY - rect.top) * (brushCanvas.height / rect.height),
+      }};
+    }}
+
+    function pushUndo() {{
+      try {{
+        undoStack.push(brushCtx.getImageData(0, 0, brushCanvas.width, brushCanvas.height));
+        if (undoStack.length > 25) undoStack.shift();
+      }} catch (_) {{}}
+    }}
+
+    function performUndo() {{
+      if (!undoStack.length) return;
+      const snap = undoStack.pop();
+      brushCtx.putImageData(snap, 0, 0);
+    }}
+
+    function paintAt(x, y) {{
+      const r = Number(brushSizeInput.value) / 2;
+      brushCtx.fillStyle = brushColor;
+      brushCtx.beginPath();
+      brushCtx.arc(x, y, r, 0, Math.PI * 2);
+      brushCtx.fill();
+    }}
+
+    brushCanvas.addEventListener("pointerdown", (ev) => {{
+      if (!activeEditItem) return;
+      ev.preventDefault();
+      const pos = canvasPos(ev);
+      if (editorTool === "eyedrop") {{
+        const px = brushCtx.getImageData(Math.floor(pos.x), Math.floor(pos.y), 1, 1).data;
+        const hex = "#" + [px[0], px[1], px[2]].map((c) => c.toString(16).padStart(2, "0")).join("");
+        brushColor = hex;
+        colorSwatch.style.background = hex;
+        setEditorTool("brush");
+        return;
+      }}
+      pushUndo();
+      isDrawing = true;
+      paintAt(pos.x, pos.y);
+      brushCanvas.setPointerCapture(ev.pointerId);
+    }});
+
+    brushCanvas.addEventListener("pointermove", (ev) => {{
+      if (!isDrawing || editorTool !== "brush") return;
+      ev.preventDefault();
+      const pos = canvasPos(ev);
+      paintAt(pos.x, pos.y);
+    }});
+
+    brushCanvas.addEventListener("pointerup", () => {{ isDrawing = false; }});
+    brushCanvas.addEventListener("pointercancel", () => {{ isDrawing = false; }});
+
+    toolBrush.addEventListener("click", () => setEditorTool("brush"));
+    toolEyedrop.addEventListener("click", () => setEditorTool("eyedrop"));
+    brushSizeInput.addEventListener("input", () => {{ brushSizeVal.textContent = `${{brushSizeInput.value}}px`; }});
+    document.getElementById("btnUndo").addEventListener("click", performUndo);
+    document.getElementById("btnCloseEdit").addEventListener("click", () => {{
+      brushModal.classList.remove("open");
+      activeEditItem = null;
+    }});
+    document.getElementById("btnSaveEdit").addEventListener("click", () => {{
+      if (!activeEditItem) return;
+      const dataUrl = brushCanvas.toDataURL("image/png");
+      activeEditItem.clean_src = dataUrl;
+      activeEditItem.clean_found = true;
+      editedFilenames.add(activeEditItem.filename);
+
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = activeEditItem.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+
+      const fn = activeEditItem.filename;
+      brushModal.classList.remove("open");
+      activeEditItem = null;
+      setChoice(fn, "cleaned");
+    }});
+
     function render() {{
       const q = searchQuery.trim().toLowerCase();
       const filtered = ITEMS.filter((it) => {{
         if (activeVerdict !== "ALL" && it.verdict !== activeVerdict) return false;
         const ch = choiceMap[it.filename] || "quarantined";
+        const isApproved = (ch === "cleaned" || ch === "original" || ch === "recropped_raw");
         if (activeStatus === "ALL") {{
-          // Oculta descartados definitivamente da visualização padrão
-          if (ch === "rejected") return false;
-        }} else if (activeStatus === "original") {{
-          if (ch !== "original" && ch !== "recropped_raw") return false;
-        }} else if (ch !== activeStatus) {{
-          return false;
+          // Fila padrão: mostra APENAS pendentes (oculta aprovadas e descartadas)
+          if (ch !== "quarantined") return false;
+        }} else if (activeStatus === "approved") {{
+          if (!isApproved) return false;
+        }} else if (activeStatus === "rejected") {{
+          if (ch !== "rejected") return false;
         }}
         if (q) {{
           const hay = `${{it.filename}} ${{it.species}} ${{it.order}} ${{it.verdict}} ${{it.reason}}`.toLowerCase();
@@ -740,6 +951,8 @@ def render_html(
           ? `<span class="badge badge-sem">Foto / SEM (tons preservados)</span>` : "";
         const rawBadge = useRawRecrop
           ? `<span class="badge" style="background:#dbeafe;color:#1e40af;">Re-crop bruto disponível</span>` : "";
+        const editBadge = editedFilenames.has(it.filename)
+          ? `<span class="badge" style="background:#fef08a;color:#854d0e;">Editada</span>` : "";
 
         const leftThumb = leftFound
           ? `<img loading="lazy" src="${{escapeHtml(leftSrc)}}" alt="${{escapeHtml(leftLabel)}} ${{escapeHtml(it.filename)}}" />`
@@ -764,6 +977,7 @@ def render_html(
               <span class="badge">${{escapeHtml(it.verdict)}}</span>
               ${{semBadge}}
               ${{rawBadge}}
+              ${{editBadge}}
             </div>
             <div class="sp">${{escapeHtml(metaLine)}}</div>
             <div class="fname">${{escapeHtml(it.filename)}}</div>
@@ -773,6 +987,7 @@ def render_html(
               <button type="button" class="btn-orig ${{ch === leftChoiceKey ? "selected" : ""}}">${{escapeHtml(leftBtnLabel)}}</button>
               <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
               <button type="button" class="btn-reject ${{ch === "rejected" ? "selected" : ""}}">Descartar (Texto/Lixo)</button>
+              <button type="button" class="btn-edit">Editar (Pincel)</button>
             </div>
           </div>
         `;
@@ -796,6 +1011,7 @@ def render_html(
         card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, leftChoiceKey));
         card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
         card.querySelector(".btn-reject").addEventListener("click", () => setChoice(it.filename, "rejected"));
+        card.querySelector(".btn-edit").addEventListener("click", () => openBrushEditor(it));
         grid.appendChild(card);
       }}
     }}
@@ -807,7 +1023,14 @@ def render_html(
 
     zoomModal.addEventListener("click", () => zoomModal.classList.remove("open"));
     document.addEventListener("keydown", (ev) => {{
-      if (ev.key === "Escape") zoomModal.classList.remove("open");
+      if (ev.key === "Escape") {{
+        zoomModal.classList.remove("open");
+        brushModal.classList.remove("open");
+        activeEditItem = null;
+      }} else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z" && brushModal.classList.contains("open")) {{
+        ev.preventDefault();
+        performUndo();
+      }}
     }});
 
     document.getElementById("btnClear").addEventListener("click", () => {{
@@ -840,6 +1063,7 @@ def render_html(
         rescued_filenames: rescued,
         source_choice: sortedChoice,
         rejected_filenames: rejected,
+        edited_filenames: Array.from(editedFilenames).sort(),
         updated_at: new Date().toISOString(),
       }};
       const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: "application/json" }});

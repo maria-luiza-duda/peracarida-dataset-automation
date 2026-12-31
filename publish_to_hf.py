@@ -603,15 +603,20 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             print("🧹 Nenhum PNG bloqueado encontrado no remoto para remover.")
 
     # 3. Monta fila incremental de PNGs limpos faltantes (prioriza locais, depois Drive)
+    # Trava estrita anti-sobrescrita: nunca reenvia nem sobrescreve arquivos já em images/ no HF.
     missing_queue: List[Tuple[str, Optional[Path], Optional[str]]] = []
     seen_queued: Set[str] = set()
     skipped_blocked = 0
+    skipped_existing = 0
 
     for name in sorted(local_pngs.keys()):
         if name in blocked_pngs:
             skipped_blocked += 1
             continue
-        if name not in existing_png_names and name not in seen_queued:
+        if name in existing_png_names:
+            skipped_existing += 1
+            continue
+        if name not in seen_queued:
             missing_queue.append((name, local_pngs[name], None))
             seen_queued.add(name)
 
@@ -619,12 +624,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         if name in blocked_pngs:
             skipped_blocked += 1
             continue
-        if name not in existing_png_names and name not in seen_queued:
+        if name in existing_png_names:
+            skipped_existing += 1
+            continue
+        if name not in seen_queued:
             missing_queue.append((name, None, drive_pngs[name]))
             seen_queued.add(name)
 
     if skipped_blocked:
         print(f"🚫 {skipped_blocked} recorte(s) local/Drive ignorado(s) por estarem em quarentena/visual_gate.")
+    if skipped_existing:
+        print(f"🔒 Trava anti-sobrescrita: {skipped_existing} PNG(s) já presentes em images/ no HF preservados (0 sobrescritas).")
 
     total_missing = len(missing_queue)
     if sync_limit > 0 and total_missing > sync_limit:
