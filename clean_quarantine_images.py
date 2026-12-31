@@ -373,86 +373,247 @@ def _tight_crop_by_mask(rgb: np.ndarray, mask: np.ndarray, margin_px: int = 14) 
     return rgb[max(0, int(ys.min()) - m) : min(h, int(ys.max()) + 1 + m), max(0, int(xs.min()) - m) : min(w, int(xs.max()) + 1 + m)]
 
 
+def _classify_junk_or_text(rgb: np.ndarray) -> str:
+    """Filtro determinístico pré-limpeza para detectar página em branco, bloco de texto ou tabela."""
+    arr = rgb.astype(np.float32)
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    h, w = gray.shape
+    if h < 16 or w < 16:
+        return "SUSPECT_TINY_OR_BLANK"
+
+    std_all = float(np.std(gray))
+    mean_all = float(np.mean(gray))
+    ink_ratio = float(np.mean(gray < 215.0))
+    if std_all < 6.0 and (mean_all > 240.0 or ink_ratio < 0.004):
+        return "SUSPECT_BLANK_PAGE"
+
+    # Só aplica heurística de bloco de texto/tabela em fundos claros (evita falsos positivos em SEM escuro)
+    if float(np.median(gray)) < 160.0 or cv2 is None:
+        return "OK"
+
+    gray_u8 = gray.astype(np.uint8)
+    _, bin_inv = cv2.threshold(gray_u8, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(bin_inv, connectivity=8)
+    if num_labels <= 1:
+        return "SUSPECT_BLANK_PAGE"
+
+    small_glyphs = 0
+    glyph_heights: List[int] = []
+    max_comp_area = int(stats[1:, 4].max()) if num_labels > 1 else 0
+    for lbl in range(1, num_labels):
+        _, _, bw, bh, area = [int(v) for v in stats[lbl]]
+        if area < 4:
+            continue
+        if 6 <= bh <= 34 and 2 <= bw <= 65 and area <= 500:
+            small_glyphs += 1
+            glyph_heights.append(bh)
+
+    # Muitos caracteres pequenos de altura uniforme sem um grande corpo de espécime = bloco de texto
+    if small_glyphs >= 35 and max_comp_area < (h * w * 0.04):
+        med_gh = float(np.median(glyph_heights))
+        if med_gh > 0 and float(np.std(glyph_heights)) / med_gh < 0.65:
+            return "SUSPECT_TEXT_BLOCK"
+
+    # Grade de tabela: múltiplas linhas horizontais e verticais longas cruzando a imagem
+    horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 4), 1))
+    vert_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 4)))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, horiz_k)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, vert_k)
+    h_cov = float(np.mean(h_lines > 0))
+    v_cov = float(np.mean(v_lines > 0))
+    if h_cov > 0.015 and v_cov > 0.015:
+        return "SUSPECT_TABLE_GRID"
+
+    return "OK"
+
+
 def _clean_line_drawing(
     rgb: np.ndarray,
-    kernel_size: int = 3,
+    kernel_size: int = 9,
     crop_margin_px: int = 14,
 ) -> Dict[str, object]:
-    """Pipeline A: protege interior (RETR_EXTERNAL + FILLED), remove letras/escalas e faz tight crop."""
+    """Pipeline A (line_drawing): fechamento auxiliar 9x9, união estrutural e preservação interna absoluta.
+
+    Regras estritas:
+    - O fechamento morfológico ocorre APENAS em uma cópia de máscara (nunca altera pixels originais).
+    - Mantém a união de todos os componentes estruturais próximos ao corpo principal
+      (antenas, patas, urópodes, cerdas) usando bounding box expandida / convex hull.
+    - NUNCA apaga qualquer componente (ocelo, ponto, hachura ou linha curta) que esteja
+      dentro ou sobrepondo a máscara/caixa fechada do animal.
+    - Apaga SOMENTE:
+      (a) letras/números isolados nas margens externas (bem separados do corpo);
+      (b) barras de escala retas e isoladas fora da máscara do animal (AR >= 12).
+    """
     norm = _gentle_background_normalize(rgb)
     gray_u8 = (0.299 * norm[:, :, 0] + 0.587 * norm[:, :, 1] + 0.114 * norm[:, :, 2]).astype(np.uint8)
     h, w = gray_u8.shape
 
     thr = max(_otsu_threshold(gray_u8), 210)
     ink_mask = (gray_u8 < thr).astype(np.uint8)
-    ink_clean, removed_bars, removed_letters = _remove_bars_and_corner_text_from_mask(ink_mask)
 
-    # Kernel reduzido (3x3 padrão): não funde letras A/B/1 e barras próximas ao corpo
-    k = max(3, int(kernel_size) | 1)
+    # Fechamento morfológico auxiliar (APENAS na cópia de máscara) para fechar micro-lacunas de contorno
+    k = max(7, int(kernel_size) | 1)
     if cv2 is not None:
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        closed = cv2.morphologyEx(ink_clean, cv2.MORPH_CLOSE, kernel, iterations=1)
-        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return {
-                "image": norm,
-                "mode": "line_drawing",
-                "removed_components": removed_bars + removed_letters,
-                "removed_bars": removed_bars,
-                "removed_letters": removed_letters,
-                "removed_pixels": 0,
-                "removed_area_pct": 0.0,
-            }
-
-        img_cx, img_cy = w / 2.0, h / 2.0
-        max_dist = float(np.hypot(img_cx, img_cy)) or 1.0
-        best_idx = 0
-        best_score = -1.0
-        for idx, cnt in enumerate(contours):
-            area = float(cv2.contourArea(cnt))
-            if area < 20.0:
-                continue
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            ar = bw / float(max(1, bh))
-            if (ar > 18.0 or ar < 0.055) and area < (h * w * 0.08):
-                continue
-            cx = x + bw / 2.0
-            cy = y + bh / 2.0
-            dist_norm = float(np.hypot(cx - img_cx, cy - img_cy)) / max_dist
-            center_weight = max(0.15, 1.0 - 0.85 * dist_norm)
-            fill_ratio = area / float(max(1, bw * bh))
-            border_pen = 0.2 if (fill_ratio < 0.04 and (bw >= int(w * 0.85) or bh >= int(h * 0.85))) else 1.0
-            score = area * center_weight * border_pen
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-
-        mask_protegida = np.zeros((h, w), dtype=np.uint8)
-        cv2.drawContours(mask_protegida, [contours[best_idx]], -1, 255, thickness=cv2.FILLED)
-        other_comps = max(0, len(contours) - 1) + removed_bars + removed_letters
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        closed_mask = cv2.morphologyEx(ink_mask, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+        num_labels, labels, stats = _connected_components(closed_mask)
     else:
-        num_labels, labels, stats = _connected_components(ink_clean)
-        if num_labels <= 1:
-            mask_protegida = np.full((h, w), 255, dtype=np.uint8)
-            other_comps = removed_bars + removed_letters
+        closed_mask = ink_mask.copy()
+        num_labels, labels, stats = _connected_components(closed_mask)
+
+    if num_labels <= 1:
+        return {
+            "image": norm,
+            "mode": "line_drawing",
+            "removed_components": 0,
+            "removed_bars": 0,
+            "removed_letters": 0,
+            "removed_pixels": 0,
+            "removed_area_pct": 0.0,
+        }
+
+    img_cx, img_cy = w / 2.0, h / 2.0
+    max_dist = float(np.hypot(img_cx, img_cy)) or 1.0
+
+    # Seleciona o componente principal do corpo (área + centralidade, penalizando linhas de borda/escala)
+    main_lbl = 1
+    best_score = -1.0
+    for lbl in range(1, num_labels):
+        x, y, bw, bh, area = [int(v) for v in stats[lbl]]
+        if area < 25 or bw <= 0 or bh <= 0:
+            continue
+        ar = max(bw / float(bh), bh / float(bw))
+        if ar >= 12.0 and area < (h * w * 0.08):
+            continue
+        cx = x + bw / 2.0
+        cy = y + bh / 2.0
+        dist_norm = float(np.hypot(cx - img_cx, cy - img_cy)) / max_dist
+        center_weight = max(0.20, 1.0 - 0.80 * dist_norm)
+        fill_ratio = area / float(max(1, bw * bh))
+        border_pen = 0.25 if (fill_ratio < 0.03 and (bw >= int(w * 0.88) or bh >= int(h * 0.88))) else 1.0
+        score = float(area) * center_weight * border_pen
+        if score > best_score:
+            best_score = score
+            main_lbl = lbl
+
+    mx, my, mbw, mbh, m_area = [int(v) for v in stats[main_lbl]]
+    # Caixa do corpo expandida (garante preservação de antenas, patas, urópodes, cerdas e todos os ocelos internos)
+    prox_x = max(18, int(mbw * 0.14))
+    prox_y = max(18, int(mbh * 0.14))
+    animal_x1 = max(0, mx - prox_x)
+    animal_y1 = max(0, my - prox_y)
+    animal_x2 = min(w, mx + mbw + prox_x)
+    animal_y2 = min(h, my + mbh + prox_y)
+
+    # Identifica o contorno fechado do corpo principal + união de componentes estruturais próximos
+    keep_labels: List[int] = [main_lbl]
+    for lbl in range(1, num_labels):
+        if lbl == main_lbl:
+            continue
+        x, y, bw, bh, area = [int(v) for v in stats[lbl]]
+        if area < 2 or bw <= 0 or bh <= 0:
+            continue
+        ar = max(bw / float(bh), bh / float(bw))
+        is_scale_bar = ar >= 12.0 and max(bw, bh) >= max(28, int(min(h, w) * 0.07))
+        overlaps_body_box = not (
+            (x + bw) < animal_x1 or x > animal_x2 or (y + bh) < animal_y1 or y > animal_y2
+        )
+        # Regra absoluta: qualquer componente que sobreponha a caixa expandida do animal é preservado,
+        # exceto barras de escala isoladas muito finas claramente nas extremidades externas.
+        in_outer_strip = (
+            (y + bh) <= max(14, int(h * 0.12))
+            or y >= (h - max(14, int(h * 0.12)))
+            or (x + bw) <= max(14, int(w * 0.12))
+            or x >= (w - max(14, int(w * 0.12)))
+        )
+        if overlaps_body_box and not (is_scale_bar and in_outer_strip):
+            keep_labels.append(lbl)
+
+    # Constrói máscara protegida preenchendo os contornos externos de todos os componentes mantidos
+    # (garante que 100% do interior — ocelos, olhos, hachuras, pontilhados e depressões — fique intocado).
+    union_mask = np.isin(labels, keep_labels).astype(np.uint8)
+    mask_protegida = np.zeros((h, w), dtype=np.uint8)
+    if cv2 is not None:
+        contours, _ = cv2.findContours(union_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(mask_protegida, contours, -1, 255, thickness=cv2.FILLED)
         else:
-            main_lbl = int(np.argmax(stats[1:, 4])) + 1
-            mask_protegida = ((labels == main_lbl).astype(np.uint8)) * 255
-            other_comps = max(0, num_labels - 2) + removed_bars + removed_letters
+            mask_protegida[union_mask > 0] = 255
+    else:
+        mask_protegida[union_mask > 0] = 255
+
+    # Reforça a regra de preservação absoluta: protege toda a área da caixa do corpo principal
+    # (ocelos/olhos/pontos nunca são removidos mesmo que estejam isolados dentro da carapaça).
+    mask_protegida[my : my + mbh, mx : mx + mbw] = 255
+
+    # Agora inspeciona APENAS os componentes ORIGINAIS fora da máscara protegida:
+    # apaga SOMENTE letras/números isolados em margens externas e barras de escala (AR >= 12).
+    # Na dúvida, PRESERVA o pixel original.
+    orig_num, orig_labels, orig_stats = _connected_components(ink_mask)
+    erase_ids: List[int] = []
+    removed_bars = 0
+    removed_letters = 0
+
+    margin_y = max(18, int(h * 0.22))
+    margin_x = max(18, int(w * 0.22))
+    corner_y = max(24, int(h * 0.28))
+    corner_x = max(24, int(w * 0.28))
+
+    for lbl in range(1, orig_num):
+        x, y, bw, bh, area = [int(v) for v in orig_stats[lbl]]
+        if bw <= 0 or bh <= 0 or area < 2:
+            continue
+        # Se qualquer pixel desse componente toca/sobrepõe a máscara protegida do animal -> PRESERVAR
+        roi_prot = mask_protegida[y : y + bh, x : x + bw]
+        roi_comp = (orig_labels[y : y + bh, x : x + bw] == lbl)
+        if np.any(roi_prot[roi_comp] > 0):
+            continue
+
+        ar = max(bw / float(bh), bh / float(bw))
+        is_scale_bar = ar >= 12.0 and max(bw, bh) >= max(24, int(min(h, w) * 0.06))
+        in_outer_margin = (
+            (y + bh) <= margin_y
+            or y >= (h - margin_y)
+            or (x + bw) <= margin_x
+            or x >= (w - margin_x)
+        )
+        in_corner = (
+            (x + bw <= corner_x or x >= (w - corner_x))
+            and (y + bh <= corner_y or y >= (h - corner_y))
+        )
+        is_isolated_letter = (
+            area <= max(750, int(m_area * 0.03))
+            and max(bw, bh) <= max(52, int(min(h, w) * 0.14))
+            and (in_outer_margin or in_corner)
+        )
+
+        if is_scale_bar:
+            erase_ids.append(lbl)
+            removed_bars += 1
+        elif is_isolated_letter:
+            erase_ids.append(lbl)
+            removed_letters += 1
+        # Caso contrário: na dúvida, PRESERVA o pixel original (não apaga!)
+
+    erase_mask = np.isin(orig_labels, erase_ids) if erase_ids else np.zeros((h, w), dtype=bool)
+    # Garantia final: nunca apagar dentro de mask_protegida
+    erase_mask[mask_protegida > 0] = False
 
     ink_ref = (gray_u8 < 220).astype(np.uint8)
     total_ink = int(ink_ref.sum())
-    outside = mask_protegida == 0
-    removed_px = int(ink_ref[outside].sum())
+    removed_px = int(ink_ref[erase_mask].sum())
     removed_pct = (removed_px / float(total_ink) * 100.0) if total_ink > 0 else 0.0
 
     cleaned_full = norm.copy()
-    cleaned_full[outside] = 255
-    cleaned = _tight_crop_by_mask(cleaned_full, mask_protegida, margin_px=crop_margin_px)
+    cleaned_full[erase_mask] = 255
+
+    # Tight crop usa a união do que sobrou (máscara protegida + traços preservados), nunca cortando apêndices
+    final_keep_mask = ((mask_protegida > 0) | ((ink_mask > 0) & (~erase_mask))).astype(np.uint8)
+    cleaned = _tight_crop_by_mask(cleaned_full, final_keep_mask, margin_px=crop_margin_px)
     return {
         "image": cleaned,
         "mode": "line_drawing",
-        "removed_components": other_comps,
+        "removed_components": removed_bars + removed_letters,
         "removed_bars": removed_bars,
         "removed_letters": removed_letters,
         "removed_pixels": removed_px,
@@ -493,23 +654,42 @@ def _auto_trim_uniform_plate_borders(rgb: np.ndarray, margin_px: int = 8) -> np.
 
 
 def _clean_photo_or_sem(rgb: np.ndarray) -> Dict[str, object]:
-    """Pipeline B: recorta margens externas e apaga letras/escalas nos cantos pela mediana local."""
+    """Pipeline B (photo_or_sem) — 100% isolado do Pipeline A.
+
+    Detecta barras de escala (retas H/V) e letras/rótulos em cantos e bordas usando
+    contraste LOCAL (top-hat / black-hat morfológico), removendo-os com
+    ``cv2.inpaint(..., INPAINT_TELEA)`` (ou mediana local no fallback) sem forçar
+    fundo branco, sem binarizar e sem tocar no espécime.
+    """
     trimmed = _auto_trim_uniform_plate_borders(rgb, margin_px=6)
     out = trimmed.copy()
     h, w, _ = out.shape
-    gray = 0.299 * out[:, :, 0] + 0.587 * out[:, :, 1] + 0.114 * out[:, :, 2]
-    median_bg = float(np.median(gray))
+    gray_u8 = (0.299 * out[:, :, 0] + 0.587 * out[:, :, 1] + 0.114 * out[:, :, 2]).astype(np.uint8)
 
-    # Destaca apenas anotações de altíssimo contraste (branco puro sobre fundo escuro ou preto sobre fundo claro)
-    if median_bg < 145.0:
-        annot_mask = (gray > max(215.0, median_bg + 80.0)).astype(np.uint8)
+    # Faixas de borda e cantos (mais generosas para pegar rótulos levemente afastados do canto)
+    corner_x = max(28, int(w * 0.28))
+    corner_y = max(28, int(h * 0.28))
+    edge_band = max(20, int(min(h, w) * 0.20))
+
+    if cv2 is not None:
+        # Contraste local: destaca anotações claras em fundo escuro/degradê (top-hat)
+        # e anotações escuras em fundo claro/degradê (black-hat)
+        local_k = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 19))
+        tophat = cv2.morphologyEx(gray_u8, cv2.MORPH_TOPHAT, local_k)
+        blackhat = cv2.morphologyEx(gray_u8, cv2.MORPH_BLACKHAT, local_k)
+        local_resp = cv2.max(tophat, blackhat)
+
+        thr_local = max(48, int(np.percentile(local_resp, 96)))
+        annot_mask = (local_resp >= thr_local).astype(np.uint8) * 255
     else:
-        annot_mask = (gray < min(45.0, median_bg - 110.0)).astype(np.uint8)
+        median_bg = float(np.median(gray_u8))
+        if median_bg < 145.0:
+            annot_mask = (gray_u8 > max(205.0, median_bg + 65.0)).astype(np.uint8) * 255
+        else:
+            annot_mask = (gray_u8 < min(55.0, median_bg - 85.0)).astype(np.uint8) * 255
 
-    num_labels, _, stats = _connected_components(annot_mask)
-    corner_x = max(20, int(w * 0.22))
-    corner_y = max(20, int(h * 0.22))
-    edge_band = max(14, int(min(h, w) * 0.14))
+    num_labels, _, stats = _connected_components((annot_mask > 0).astype(np.uint8))
+    inpaint_mask = np.zeros((h, w), dtype=np.uint8)
 
     removed_bars = 0
     removed_letters = 0
@@ -517,30 +697,63 @@ def _clean_photo_or_sem(rgb: np.ndarray) -> Dict[str, object]:
 
     for lbl in range(1, num_labels):
         x, y, bw, bh, area = [int(v) for v in stats[lbl]]
-        if area < 6 or bw <= 0 or bh <= 0:
+        if area < 8 or bw <= 0 or bh <= 0:
             continue
-        in_corner = (x + bw <= corner_x or x >= w - corner_x) and (y + bh <= corner_y or y >= h - corner_y)
-        in_edge = (y + bh <= edge_band or y >= h - edge_band or x + bw <= edge_band or x >= w - edge_band)
-        is_scale_bar = (bw >= 10 * bh and bw >= 25) or (bh >= 10 * bw and bh >= 25)
-        is_letter = area <= 900 and max(bw, bh) <= max(44, int(min(h, w) * 0.12))
 
-        if (is_scale_bar and in_edge) or (is_letter and in_corner):
-            # Preenchimento conservador pela mediana da cor de fundo local ao redor da caixa
-            rx1, ry1 = max(0, x - 6), max(0, y - 6)
-            rx2, ry2 = min(w, x + bw + 6), min(h, y + bh + 6)
-            ring = out[ry1:ry2, rx1:rx2].copy()
-            ring_mask = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
-            ring_mask[(y - ry1) : (y + bh - ry1), (x - rx1) : (x + bw - rx1)] = False
-            ring_pixels = ring[ring_mask]
-            if ring_pixels.size == 0:
+        # Ignora componentes enormes que possam ser parte do espécime
+        if area > int(h * w * 0.04):
+            continue
+
+        in_corner = (
+            (x + bw <= corner_x or x >= (w - corner_x))
+            and (y + bh <= corner_y or y >= (h - corner_y))
+        )
+        in_edge = (
+            (y + bh) <= edge_band
+            or y >= (h - edge_band)
+            or (x + bw) <= edge_band
+            or x >= (w - edge_band)
+        )
+        ar = max(bw / float(bh), bh / float(bw))
+        is_scale_bar = ar >= 10.0 and max(bw, bh) >= max(24, int(min(h, w) * 0.08))
+        is_letter = (
+            area <= 1400
+            and max(bw, bh) <= max(54, int(min(h, w) * 0.14))
+            and ar < 8.0
+        )
+
+        # Remove SOMENTE nas zonas de borda/canto (nunca no interior do espécime)
+        if (is_scale_bar and in_edge) or (is_letter and (in_corner or in_edge)):
+            # Ignora blocos que avancem demais para o centro da imagem
+            cx = x + bw / 2.0
+            cy = y + bh / 2.0
+            if (0.28 * w < cx < 0.72 * w) and (0.28 * h < cy < 0.72 * h):
                 continue
-            local_med = np.median(ring_pixels, axis=0).astype(np.uint8)
-            out[max(0, y - 1) : min(h, y + bh + 1), max(0, x - 1) : min(w, x + bw + 1)] = local_med
+            pad = 2
+            x1, y1 = max(0, x - pad), max(0, y - pad)
+            x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
+            inpaint_mask[y1:y2, x1:x2] = 255
             removed_px += area
             if is_scale_bar:
                 removed_bars += 1
             else:
                 removed_letters += 1
+
+    if removed_px > 0:
+        if cv2 is not None:
+            bgr = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
+            inpainted_bgr = cv2.inpaint(bgr, inpaint_mask, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+            out = cv2.cvtColor(inpainted_bgr, cv2.COLOR_BGR2RGB)
+        else:
+            # Fallback sem OpenCV: preenchimento pela mediana local da borda
+            ys, xs = np.where(inpaint_mask > 0)
+            if ys.size > 0:
+                rx1, ry1 = max(0, int(xs.min()) - 6), max(0, int(ys.min()) - 6)
+                rx2, ry2 = min(w, int(xs.max()) + 6), min(h, int(ys.max()) + 6)
+                ring_mask = inpaint_mask[ry1:ry2, rx1:rx2] == 0
+                ring_pixels = out[ry1:ry2, rx1:rx2][ring_mask]
+                if ring_pixels.size > 0:
+                    out[inpaint_mask > 0] = np.median(ring_pixels, axis=0).astype(np.uint8)
 
     total_px = max(1, h * w)
     return {
@@ -564,7 +777,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--raw-recrop-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine_raw"))
     parser.add_argument("--rescue-list", type=Path, default=None, help="Opcional: rescue_list.json (pula rejected_filenames e inclui rescued_filenames).")
     parser.add_argument("--include-all", action="store_true")
-    parser.add_argument("--kernel-size", type=int, default=3, help="Kernel morfológico reduzido para line_drawing (padrão: 3).")
+    parser.add_argument("--kernel-size", type=int, default=9, help="Kernel morfológico auxiliar (cópia de máscara) para line_drawing (padrão: 9).")
     parser.add_argument("--crop-margin-px", type=int, default=14, help="Margem branca final do tight crop (12–16px).")
     parser.add_argument("--recrop-cutoff", action="store_true")
     parser.add_argument("--checkpoint", type=Path, default=None)
@@ -579,6 +792,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     image_index = _index_local_images(args.images_dir)
     rescued_lower, rejected_lower = _load_rescue_sets(args.rescue_list)
     recoverable: Set[str] = set(DEFAULT_RECOVERABLE_VERDICTS)
+
+    # Remove permanentemente da pasta de saída qualquer arquivo já em rejected_filenames
+    purged_rejected = 0
+    if not args.dry_run and rejected_lower:
+        for out_dir in (args.output_dir, args.raw_recrop_dir):
+            if not out_dir.is_dir():
+                continue
+            for p in list(out_dir.glob("*.png")):
+                if p.name.lower() in rejected_lower:
+                    p.unlink(missing_ok=True)
+                    purged_rejected += 1
 
     ckpt_lookup: Dict[str, Dict[str, object]] = {}
     pdf_index: Dict[str, Path] = {}
@@ -629,12 +853,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         f"🧼 Pipeline A/B ativo: {len(targets)} PNG(s) pendentes | "
         f"pulados (rescued_filenames): {skipped_rescued} | "
         f"pulados (rejected_filenames): {skipped_rejected} | "
+        f"purgados da saída: {purged_rejected} | "
         f"motor: {engine} | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
     )
 
     report_out: List[Dict[str, object]] = []
     modes: Counter[str] = Counter()
+    junk_counts: Counter[str] = Counter()
     recrop_status_counts: Counter[str] = Counter()
+    bars_by_mode: Counter[str] = Counter()
+    letters_by_mode: Counter[str] = Counter()
     total_comps = 0
     total_bars = 0
     total_letters = 0
@@ -684,6 +912,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                         recrop_status = "RECROP_SKIP_RENDER_ERROR"
             recrop_status_counts[recrop_status] += 1
 
+        # Filtro determinístico pré-limpeza (bloco de texto / tabela / página em branco)
+        junk_flag = _classify_junk_or_text(rgb_in)
+        junk_counts[junk_flag] += 1
+
         modality = _detect_modality(rgb_in)
         if modality == "photo_or_sem":
             res = _clean_photo_or_sem(rgb_in)
@@ -699,9 +931,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
         mode = str(res["mode"])
         modes[mode] += 1
+        r_bars = int(res["removed_bars"])
+        r_letters = int(res["removed_letters"])
+        bars_by_mode[mode] += r_bars
+        letters_by_mode[mode] += r_letters
         total_comps += int(res["removed_components"])
-        total_bars += int(res["removed_bars"])
-        total_letters += int(res["removed_letters"])
+        total_bars += r_bars
+        total_letters += r_letters
         total_pixels += int(res["removed_pixels"])
 
         if args.recrop_cutoff and verdict == "CUT_OFF_BODY" and recrop_status == "RECROP_OK":
@@ -713,14 +949,15 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             "image_file": fname,
             "verdict": verdict,
             "mode": mode,
+            "junk_flag": junk_flag,
             "is_rescued": "SIM" if fname.lower() in rescued_lower else "NÃO",
             "recropped_cutoff": "SIM" if recropped else "NÃO",
             "recrop_status": recrop_status,
             "orig_size": orig_size_str,
             "raw_recrop_size": raw_recrop_size,
             "removed_components": res["removed_components"],
-            "removed_bars": res["removed_bars"],
-            "removed_letters": res["removed_letters"],
+            "removed_bars": r_bars,
+            "removed_letters": r_letters,
             "removed_pixels": res["removed_pixels"],
             "removed_area_pct": res["removed_area_pct"],
             "output_size": clean_size_str,
@@ -738,6 +975,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 "image_file",
                 "verdict",
                 "mode",
+                "junk_flag",
                 "is_rescued",
                 "recropped_cutoff",
                 "recrop_status",
@@ -758,12 +996,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     print("=" * 68)
     print("LIMPEZA A/B CONCLUÍDA (0 CHAMADAS GEMINI)")
     print("=" * 68)
-    print(f"Processadas: {len(targets)} | Puladas (descartadas): {skipped_rejected}")
+    print(f"Processadas: {len(targets)} | Puladas (aprovadas): {skipped_rescued} | Puladas (descartadas): {skipped_rejected} | Purgadas da saída: {purged_rejected}")
     print(f"Modalidades: line_drawing={modes['line_drawing']} | photo_or_sem={modes['photo_or_sem']}")
+    print(f"Filtro texto/lixo: {dict(junk_counts)}")
     if args.recrop_cutoff:
         print(f"Status CUT_OFF_BODY: {dict(recrop_status_counts)}")
-    print(f"Barras de escala removidas:       {total_bars}")
-    print(f"Letras/textos de canto removidos: {total_letters}")
+    print(f"Pipeline A (line_drawing): barras={bars_by_mode['line_drawing']} | letras={letters_by_mode['line_drawing']} (preservação interna ATIVA)")
+    print(f"Pipeline B (photo_or_sem): barras={bars_by_mode['photo_or_sem']} | letras={letters_by_mode['photo_or_sem']} (cv2.inpaint TELEA)")
     print(f"Total de componentes removidos:   {total_comps}")
     print(f"Total de pixels removidos:        {total_pixels:,}")
     print(f"Relatório: {csv_out}")
