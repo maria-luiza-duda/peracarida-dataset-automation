@@ -252,7 +252,40 @@ def build_items(
 
     items.sort(key=lambda it: (str(it["verdict"]), str(it["order"]), str(it["filename"]).lower()))
     return items, found_orig, found_clean, found_raw_recrop, missing_orig
-    return items, found_orig, found_clean, missing_orig
+
+
+def _load_initial_choices(rescue_list_path: Optional[Path]) -> Dict[str, str]:
+    """Pré-carrega escolhas de ``rescue_list.json`` (se existir) sem sobrescrever localStorage."""
+    candidates: List[Path] = []
+    if rescue_list_path is not None:
+        candidates.append(rescue_list_path)
+    else:
+        candidates.extend([Path("visual_gate_out/rescue_list.json"), Path("rescue_list.json")])
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            choices: Dict[str, str] = {}
+            src_map = data.get("source_choice") if isinstance(data.get("source_choice"), dict) else {}
+            for fn in data.get("rescued_filenames", []):
+                name = Path(str(fn).strip()).name
+                if name:
+                    ch = str(src_map.get(name) or src_map.get(fn) or "cleaned").strip().lower()
+                    if ch not in {"cleaned", "original", "recropped_raw"}:
+                        ch = "cleaned"
+                    choices[name] = ch
+            for fn in data.get("rejected_filenames", []):
+                name = Path(str(fn).strip()).name
+                if name:
+                    choices[name] = "rejected"
+            return choices
+        except Exception:
+            continue
+    return {}
 
 
 def render_html(
@@ -262,6 +295,7 @@ def render_html(
     cleaned_dir: Optional[Path],
     include_all: bool,
     embed_images: bool,
+    initial_choices: Optional[Dict[str, str]] = None,
 ) -> str:
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     verdict_counts = Counter(str(it["verdict"]) for it in items)
@@ -275,6 +309,7 @@ def render_html(
         [{"name": v, "count": verdict_counts[v]} for v in ordered_verdicts],
         ensure_ascii=False,
     )
+    initial_choices_json = json.dumps(initial_choices or {}, ensure_ascii=False).replace("</", "<\\/")
     mode_label = (
         "Todos os REJECT (--include-all)"
         if include_all
@@ -476,7 +511,7 @@ def render_html(
     .reason {{ font-size: 0.74rem; color: #4b5563; }}
     .btn-row {{
       display: grid;
-      grid-template-columns: 1fr 1fr 1.15fr;
+      grid-template-columns: 1fr 1fr;
       gap: 6px;
       margin-top: auto;
       padding-top: 8px;
@@ -484,6 +519,10 @@ def render_html(
     .btn-clean.selected {{ background: var(--clean); border-color: var(--clean); color: #fff; }}
     .btn-orig.selected {{ background: var(--orig); border-color: var(--orig); color: #fff; }}
     .btn-bad.selected {{ background: var(--bad); border-color: var(--bad); color: #fff; }}
+    .btn-reject {{ background: #f3f4f6; border-color: #4b5563; color: #111827; }}
+    .btn-reject.selected {{ background: #111827; border-color: #111827; color: #fff; }}
+    .card.choice-rejected {{ border-color: #374151; opacity: 0.72; }}
+    .pill-reject {{ background: #1f2937; color: #f9fafb; padding: 4px 10px; border-radius: 999px; }}
     .empty {{
       text-align: center;
       color: var(--muted);
@@ -524,8 +563,9 @@ def render_html(
       </div>
       <div class="stats">
         <span class="pill-clean" id="statClean">Usar Limpa: 0</span>
-        <span class="pill-orig" id="statOrig">Usar Original: 0</span>
+        <span class="pill-orig" id="statOrig">Usar Original/Bruta: 0</span>
         <span class="pill-bad" id="statQuarantined">Quarentena: {len(items)}</span>
+        <span class="pill-reject" id="statRejected">Descartados: 0</span>
       </div>
       <div class="actions">
         <button class="btn-export" id="btnExport">Exportar rescue_list.json</button>
@@ -537,6 +577,7 @@ def render_html(
       <button class="chip" data-status="cleaned">Só Limpa</button>
       <button class="chip" data-status="original">Só Original</button>
       <button class="chip" data-status="quarantined">Só Quarentena</button>
+      <button class="chip" data-status="rejected">Mostrar descartados</button>
       <input type="search" id="searchBox" placeholder="Buscar por arquivo, espécie ou ordem..." />
     </div>
   </header>
@@ -554,19 +595,24 @@ def render_html(
   <script>
     const ITEMS = {items_json};
     const VERDICTS = {verdicts_json};
+    const INITIAL_CHOICES = {initial_choices_json};
     const STORAGE_KEY = "peracarida_quarantine_rescue_v2";
 
-    // Mapa filename -> "cleaned" | "original" (ausente = quarentena)
+    // Mapa filename -> "cleaned" | "original" | "recropped_raw" | "rejected" (ausente = quarentena)
     let choiceMap = {{}};
+    if (INITIAL_CHOICES && typeof INITIAL_CHOICES === "object") {{
+      choiceMap = {{ ...INITIAL_CHOICES }};
+    }}
     try {{
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{{}}");
       if (saved && typeof saved === "object" && !Array.isArray(saved)) {{
-        choiceMap = saved;
+        // localStorage sempre tem prioridade sobre os defaults pré-carregados
+        choiceMap = {{ ...choiceMap, ...saved }};
       }} else {{
         // Migração opcional de versão v1 (apenas lista)
         const v1 = JSON.parse(localStorage.getItem("peracarida_quarantine_rescue_v1") || "[]");
         if (Array.isArray(v1)) {{
-          v1.forEach((fn) => {{ choiceMap[fn] = "original"; }});
+          v1.forEach((fn) => {{ if (!(fn in choiceMap)) choiceMap[fn] = "original"; }});
         }}
       }}
     }} catch (_) {{}}
@@ -582,6 +628,7 @@ def render_html(
     const statClean = document.getElementById("statClean");
     const statOrig = document.getElementById("statOrig");
     const statQuarantined = document.getElementById("statQuarantined");
+    const statRejected = document.getElementById("statRejected");
     const zoomModal = document.getElementById("zoomModal");
     const zoomImg = document.getElementById("zoomImg");
     const zoomCaption = document.getElementById("zoomCaption");
@@ -591,16 +638,18 @@ def render_html(
     }}
 
     function updateCounters() {{
-      let cClean = 0, cOrig = 0, cQ = 0;
+      let cClean = 0, cOrig = 0, cQ = 0, cRej = 0;
       for (const it of ITEMS) {{
         const ch = choiceMap[it.filename];
         if (ch === "cleaned") cClean++;
         else if (ch === "original" || ch === "recropped_raw") cOrig++;
+        else if (ch === "rejected") cRej++;
         else cQ++;
       }}
       statClean.textContent = `Usar Limpa: ${{cClean}}`;
       statOrig.textContent = `Usar Original/Bruta: ${{cOrig}}`;
       statQuarantined.textContent = `Quarentena: ${{cQ}}`;
+      statRejected.textContent = `Descartados: ${{cRej}}`;
     }}
 
     function buildVerdictChips() {{
@@ -648,12 +697,13 @@ def render_html(
       const filtered = ITEMS.filter((it) => {{
         if (activeVerdict !== "ALL" && it.verdict !== activeVerdict) return false;
         const ch = choiceMap[it.filename] || "quarantined";
-        if (activeStatus !== "ALL") {{
-          if (activeStatus === "original") {{
-            if (ch !== "original" && ch !== "recropped_raw") return false;
-          }} else if (ch !== activeStatus) {{
-            return false;
-          }}
+        if (activeStatus === "ALL") {{
+          // Oculta descartados definitivamente da visualização padrão
+          if (ch === "rejected") return false;
+        }} else if (activeStatus === "original") {{
+          if (ch !== "original" && ch !== "recropped_raw") return false;
+        }} else if (ch !== activeStatus) {{
+          return false;
         }}
         if (q) {{
           const hay = `${{it.filename}} ${{it.species}} ${{it.order}} ${{it.verdict}} ${{it.reason}}`.toLowerCase();
@@ -675,7 +725,11 @@ def render_html(
         const leftFound = useRawRecrop ? it.raw_recrop_found : it.orig_found;
 
         const card = document.createElement("article");
-        card.className = "card" + (ch === "cleaned" ? " choice-cleaned" : ((ch === "original" || ch === "recropped_raw") ? " choice-original" : ""));
+        let cardCls = "card";
+        if (ch === "cleaned") cardCls += " choice-cleaned";
+        else if (ch === "original" || ch === "recropped_raw") cardCls += " choice-original";
+        else if (ch === "rejected") cardCls += " choice-rejected";
+        card.className = cardCls;
 
         const dims = (it.width_px && it.height_px) ? `${{it.width_px}}×${{it.height_px}} px` : "";
         const ink = it.ink_pct ? ` · tinta: ${{it.ink_pct}}%` : "";
@@ -718,6 +772,7 @@ def render_html(
               <button type="button" class="btn-clean ${{ch === "cleaned" ? "selected" : ""}}" ${{it.clean_found ? "" : "disabled"}}>Usar Limpa</button>
               <button type="button" class="btn-orig ${{ch === leftChoiceKey ? "selected" : ""}}">${{escapeHtml(leftBtnLabel)}}</button>
               <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
+              <button type="button" class="btn-reject ${{ch === "rejected" ? "selected" : ""}}">Descartar (Texto/Lixo)</button>
             </div>
           </div>
         `;
@@ -740,6 +795,7 @@ def render_html(
         card.querySelector(".btn-clean").addEventListener("click", () => setChoice(it.filename, "cleaned"));
         card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, leftChoiceKey));
         card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
+        card.querySelector(".btn-reject").addEventListener("click", () => setChoice(it.filename, "rejected"));
         grid.appendChild(card);
       }}
     }}
@@ -764,21 +820,26 @@ def render_html(
 
     document.getElementById("btnExport").addEventListener("click", () => {{
       const rescued = [];
+      const rejected = [];
       const sourceChoice = {{}};
       for (const it of ITEMS) {{
         const ch = choiceMap[it.filename];
         if (ch === "cleaned" || ch === "original" || ch === "recropped_raw") {{
           rescued.push(it.filename);
           sourceChoice[it.filename] = ch;
+        }} else if (ch === "rejected") {{
+          rejected.push(it.filename);
         }}
       }}
       rescued.sort();
+      rejected.sort();
       const sortedChoice = {{}};
       for (const fn of rescued) sortedChoice[fn] = sourceChoice[fn];
 
       const payload = {{
         rescued_filenames: rescued,
         source_choice: sortedChoice,
+        rejected_filenames: rejected,
         updated_at: new Date().toISOString(),
       }};
       const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: "application/json" }});
@@ -847,6 +908,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         help="Inclui todos os vereditos REJECT (inclusive NON_WHOLE_BODY_LABEL).",
     )
     parser.add_argument(
+        "--rescue-list",
+        type=Path,
+        default=None,
+        help="Opcional: rescue_list.json para pré-carregar escolhas/descartes (padrão: visual_gate_out/rescue_list.json).",
+    )
+    parser.add_argument(
         "--embed-images",
         action="store_true",
         help="Embute os PNGs em Base64 dentro do HTML (100%% portável, ideal para tablet/Colab).",
@@ -859,6 +926,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     raw_recrop_index = _index_local_images(args.raw_recrop_dir)
     cleaning_meta = _load_cleaning_report(args.cleaned_dir)
     metadata_map = _load_optional_metadata(args.metadata_csv)
+    initial_choices = _load_initial_choices(args.rescue_list)
 
     items, found_orig, found_clean, found_raw_recrop, missing_orig = build_items(
         report_rows=rows,
@@ -878,6 +946,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         cleaned_dir=args.cleaned_dir if cleaned_index else None,
         include_all=bool(args.include_all),
         embed_images=bool(args.embed_images),
+        initial_choices=initial_choices,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(html_doc, encoding="utf-8")
