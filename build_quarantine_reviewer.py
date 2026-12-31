@@ -171,7 +171,8 @@ def build_items(
     include_all: bool,
     embed_images: bool,
     raw_recrop_index: Optional[Dict[str, Path]] = None,
-) -> Tuple[List[Dict[str, object]], int, int, int, int]:
+    locked_index: Optional[Dict[str, Path]] = None,
+) -> Tuple[List[Dict[str, object]], int, int, int, int, int]:
     """Filtra registros rejeitados e prepara lista de cartões lado a lado."""
     recoverable: Set[str] = set(DEFAULT_RECOVERABLE_VERDICTS)
     items: List[Dict[str, object]] = []
@@ -179,8 +180,10 @@ def build_items(
     found_orig = 0
     found_clean = 0
     found_raw_recrop = 0
+    found_locked = 0
     missing_orig = 0
     r_index = raw_recrop_index or {}
+    l_index = locked_index or {}
 
     for row in report_rows:
         status = _clean_str(row.get("final_status")).upper()
@@ -202,10 +205,20 @@ def build_items(
         else:
             missing_orig += 1
 
-        clean_path = cleaned_index.get(fname.lower())
-        clean_src, clean_exists = _resolve_image_src(clean_path, embed_images=embed_images)
-        if clean_exists:
-            found_clean += 1
+        locked_path = l_index.get(fname.lower())
+        is_locked_hf = False
+        if locked_path is not None and locked_path.is_file():
+            clean_src, clean_exists = _resolve_image_src(locked_path, embed_images=embed_images)
+            is_locked_hf = clean_exists
+            if is_locked_hf:
+                found_locked += 1
+            if clean_exists:
+                found_clean += 1
+        else:
+            clean_path = cleaned_index.get(fname.lower())
+            clean_src, clean_exists = _resolve_image_src(clean_path, embed_images=embed_images)
+            if clean_exists:
+                found_clean += 1
 
         raw_recrop_src = ""
         raw_recrop_exists = False
@@ -244,6 +257,7 @@ def build_items(
             "orig_found": orig_exists,
             "clean_src": clean_src,
             "clean_found": clean_exists,
+            "is_locked_hf": is_locked_hf,
             "raw_recrop_src": raw_recrop_src,
             "raw_recrop_found": raw_recrop_exists,
             "clean_mode": c_meta.get("mode", ""),
@@ -251,7 +265,7 @@ def build_items(
         })
 
     items.sort(key=lambda it: (str(it["verdict"]), str(it["order"]), str(it["filename"]).lower()))
-    return items, found_orig, found_clean, found_raw_recrop, missing_orig
+    return items, found_orig, found_clean, found_raw_recrop, found_locked, missing_orig
 
 
 def _load_initial_choices(rescue_list_path: Optional[Path]) -> Dict[str, str]:
@@ -529,6 +543,19 @@ def render_html(
     }}
     .btn-edit:hover {{ background: #fef08a; }}
     .card.choice-rejected {{ border-color: #374151; opacity: 0.72; }}
+    .card.locked-hf {{ border-color: #0f766e; }}
+    .badge-locked {{ background: #0f766e; color: #ffffff; }}
+    .locked-note {{
+      grid-column: 1 / -1;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: #0f766e;
+      background: #ccfbf1;
+      border: 1px solid #5eead4;
+      padding: 6px 8px;
+      border-radius: 8px;
+      text-align: center;
+    }}
     .pill-reject {{ background: #1f2937; color: #f9fafb; padding: 4px 10px; border-radius: 999px; }}
     .empty {{
       text-align: center;
@@ -692,6 +719,13 @@ def render_html(
       }}
     }} catch (_) {{}}
 
+    const ITEM_MAP = new Map(ITEMS.map((it) => [it.filename, it]));
+    for (const it of ITEMS) {{
+      if (it.is_locked_hf) {{
+        choiceMap[it.filename] = (INITIAL_CHOICES && INITIAL_CHOICES[it.filename]) || "cleaned";
+      }}
+    }}
+
     let activeVerdict = "ALL";
     let activeStatus = "ALL";
     let searchQuery = "";
@@ -760,6 +794,8 @@ def render_html(
     }}
 
     function setChoice(filename, choice) {{
+      const item = ITEM_MAP.get(filename);
+      if (item && item.is_locked_hf) return;
       if (choice === "quarantined") delete choiceMap[filename];
       else choiceMap[filename] = choice;
       persist();
@@ -791,6 +827,7 @@ def render_html(
     }}
 
     function openBrushEditor(item) {{
+      if (item && item.is_locked_hf) return;
       const src = item.clean_found ? item.clean_src : (item.raw_recrop_found ? item.raw_recrop_src : item.orig_src);
       if (!src) return;
       activeEditItem = item;
@@ -935,9 +972,11 @@ def render_html(
         const leftSrc = useRawRecrop ? it.raw_recrop_src : it.orig_src;
         const leftFound = useRawRecrop ? it.raw_recrop_found : it.orig_found;
 
+        const isLocked = Boolean(it.is_locked_hf);
         const card = document.createElement("article");
         let cardCls = "card";
-        if (ch === "cleaned") cardCls += " choice-cleaned";
+        if (isLocked) cardCls += " locked-hf";
+        else if (ch === "cleaned") cardCls += " choice-cleaned";
         else if (ch === "original" || ch === "recropped_raw") cardCls += " choice-original";
         else if (ch === "rejected") cardCls += " choice-rejected";
         card.className = cardCls;
@@ -945,21 +984,34 @@ def render_html(
         const dims = (it.width_px && it.height_px) ? `${{it.width_px}}×${{it.height_px}} px` : "";
         const ink = it.ink_pct ? ` · tinta: ${{it.ink_pct}}%` : "";
         const metaLine = [it.order, it.species].filter(Boolean).join(" — ") || "Espécie não informada";
-        const remTag = it.removed_components && Number(it.removed_components) > 0
+        const remTag = (!isLocked && it.removed_components && Number(it.removed_components) > 0)
           ? `<span>-${{escapeHtml(it.removed_components)}} frag.</span>` : "";
         const semBadge = (it.clean_mode === "sem_preserved" || it.clean_mode === "photo_or_sem")
           ? `<span class="badge badge-sem">Foto / SEM (tons preservados)</span>` : "";
         const rawBadge = useRawRecrop
           ? `<span class="badge" style="background:#dbeafe;color:#1e40af;">Re-crop bruto disponível</span>` : "";
+        const lockedBadge = isLocked
+          ? `<span class="badge badge-locked">TRAVADA NO HF</span>` : "";
         const editBadge = editedFilenames.has(it.filename)
           ? `<span class="badge" style="background:#fef08a;color:#854d0e;">Editada</span>` : "";
+        const rightLabel = isLocked ? "HF Travada (fonte da verdade)" : "Limpa (OpenCV)";
 
         const leftThumb = leftFound
           ? `<img loading="lazy" src="${{escapeHtml(leftSrc)}}" alt="${{escapeHtml(leftLabel)}} ${{escapeHtml(it.filename)}}" />`
           : `<div class="no-img">Original ausente</div>`;
         const cleanThumb = it.clean_found
-          ? `<img loading="lazy" src="${{escapeHtml(it.clean_src)}}" alt="Limpa ${{escapeHtml(it.filename)}}" />`
+          ? `<img loading="lazy" src="${{escapeHtml(it.clean_src)}}" alt="${{escapeHtml(rightLabel)}} ${{escapeHtml(it.filename)}}" />`
           : `<div class="no-img">Sem versão limpa</div>`;
+
+        const controlsHtml = isLocked
+          ? `<div class="locked-note">TRAVADA NO HF — versão aprovada e congelada (somente leitura)</div>`
+          : `
+              <button type="button" class="btn-clean ${{ch === "cleaned" ? "selected" : ""}}" ${{it.clean_found ? "" : "disabled"}}>Usar Limpa</button>
+              <button type="button" class="btn-orig ${{ch === leftChoiceKey ? "selected" : ""}}">${{escapeHtml(leftBtnLabel)}}</button>
+              <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
+              <button type="button" class="btn-reject ${{ch === "rejected" ? "selected" : ""}}">Descartar (Texto/Lixo)</button>
+              <button type="button" class="btn-edit">Editar (Pincel)</button>
+            `;
 
         card.innerHTML = `
           <div class="compare">
@@ -968,13 +1020,14 @@ def render_html(
               <div class="thumb-wrap" data-role="orig">${{leftThumb}}</div>
             </div>
             <div class="pane">
-              <div class="pane-label"><span>Limpa (OpenCV)</span>${{remTag}}</div>
+              <div class="pane-label"><span>${{escapeHtml(rightLabel)}}</span>${{remTag}}</div>
               <div class="thumb-wrap" data-role="clean">${{cleanThumb}}</div>
             </div>
           </div>
           <div class="body">
             <div class="badge-row">
               <span class="badge">${{escapeHtml(it.verdict)}}</span>
+              ${{lockedBadge}}
               ${{semBadge}}
               ${{rawBadge}}
               ${{editBadge}}
@@ -983,11 +1036,7 @@ def render_html(
             <div class="fname">${{escapeHtml(it.filename)}}</div>
             <div class="reason">${{escapeHtml(it.reason || "Sem detalhe adicional")}} ${{dims ? "· " + dims : ""}}${{ink}}</div>
             <div class="btn-row">
-              <button type="button" class="btn-clean ${{ch === "cleaned" ? "selected" : ""}}" ${{it.clean_found ? "" : "disabled"}}>Usar Limpa</button>
-              <button type="button" class="btn-orig ${{ch === leftChoiceKey ? "selected" : ""}}">${{escapeHtml(leftBtnLabel)}}</button>
-              <button type="button" class="btn-bad ${{ch === "quarantined" ? "selected" : ""}}">Manter em Quarentena</button>
-              <button type="button" class="btn-reject ${{ch === "rejected" ? "selected" : ""}}">Descartar (Texto/Lixo)</button>
-              <button type="button" class="btn-edit">Editar (Pincel)</button>
+              ${{controlsHtml}}
             </div>
           </div>
         `;
@@ -1001,17 +1050,19 @@ def render_html(
         }}
         if (it.clean_found) {{
           card.querySelector('[data-role="clean"]').addEventListener("click", () => {{
-            zoomCaption.textContent = `LIMPA (OpenCV) — ${{it.filename}}`;
+            zoomCaption.textContent = `${{isLocked ? "TRAVADA NO HF" : "LIMPA (OpenCV)"}} — ${{it.filename}}`;
             zoomImg.src = it.clean_src;
             zoomModal.classList.add("open");
           }});
         }}
 
-        card.querySelector(".btn-clean").addEventListener("click", () => setChoice(it.filename, "cleaned"));
-        card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, leftChoiceKey));
-        card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
-        card.querySelector(".btn-reject").addEventListener("click", () => setChoice(it.filename, "rejected"));
-        card.querySelector(".btn-edit").addEventListener("click", () => openBrushEditor(it));
+        if (!isLocked) {{
+          card.querySelector(".btn-clean").addEventListener("click", () => setChoice(it.filename, "cleaned"));
+          card.querySelector(".btn-orig").addEventListener("click", () => setChoice(it.filename, leftChoiceKey));
+          card.querySelector(".btn-bad").addEventListener("click", () => setChoice(it.filename, "quarantined"));
+          card.querySelector(".btn-reject").addEventListener("click", () => setChoice(it.filename, "rejected"));
+          card.querySelector(".btn-edit").addEventListener("click", () => openBrushEditor(it));
+        }}
         grid.appendChild(card);
       }}
     }}
@@ -1034,8 +1085,14 @@ def render_html(
     }});
 
     document.getElementById("btnClear").addEventListener("click", () => {{
-      if (!confirm("Limpar todas as marcações salvas no navegador?")) return;
-      choiceMap = {{}};
+      if (!confirm("Limpar todas as marcações não travadas salvas no navegador?")) return;
+      const next = {{}};
+      for (const it of ITEMS) {{
+        if (it.is_locked_hf) {{
+          next[it.filename] = (INITIAL_CHOICES && INITIAL_CHOICES[it.filename]) || "cleaned";
+        }}
+      }}
+      choiceMap = next;
       persist();
       updateCounters();
       render();
@@ -1115,6 +1172,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         help="Pasta com os re-crops brutos (sem máscara OpenCV) dos arquivos CUT_OFF_BODY.",
     )
     parser.add_argument(
+        "--locked-dir",
+        type=Path,
+        default=None,
+        help="Opcional: pasta protegida com cópias travadas do Hugging Face (ex.: hf_locked_approved/).",
+    )
+    parser.add_argument(
         "--metadata-csv",
         type=Path,
         default=None,
@@ -1148,11 +1211,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     image_index = _index_local_images(args.images_dir)
     cleaned_index = _index_local_images(args.cleaned_dir)
     raw_recrop_index = _index_local_images(args.raw_recrop_dir)
+    locked_index = _index_local_images(args.locked_dir)
     cleaning_meta = _load_cleaning_report(args.cleaned_dir)
     metadata_map = _load_optional_metadata(args.metadata_csv)
     initial_choices = _load_initial_choices(args.rescue_list)
 
-    items, found_orig, found_clean, found_raw_recrop, missing_orig = build_items(
+    items, found_orig, found_clean, found_raw_recrop, found_locked, missing_orig = build_items(
         report_rows=rows,
         image_index=image_index,
         cleaned_index=cleaned_index,
@@ -1161,6 +1225,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         include_all=bool(args.include_all),
         embed_images=bool(args.embed_images),
         raw_recrop_index=raw_recrop_index,
+        locked_index=locked_index,
     )
 
     html_doc = render_html(
@@ -1180,7 +1245,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     print("REVISOR HTML (ORIGINAL / RE-CROP BRUTO vs. LIMPA) — 0 GEMINI")
     print("=" * 68)
     print(f"Arquivo:          {args.output.resolve()}")
-    print(f"Cartões exibidos: {len(items)} (originais: {found_orig} | limpas: {found_clean} | recrops brutos CUT_OFF_BODY: {found_raw_recrop} | ausentes: {missing_orig})")
+    print(f"Cartões exibidos: {len(items)} (originais: {found_orig} | limpas/HF: {found_clean} | travadas HF: {found_locked} | recrops brutos CUT_OFF_BODY: {found_raw_recrop} | ausentes: {missing_orig})")
     print(f"Vereditos:        {dict(by_verdict)}")
     print("Abra o arquivo no navegador para revisar e exportar rescue_list.json.")
     print("=" * 68)
