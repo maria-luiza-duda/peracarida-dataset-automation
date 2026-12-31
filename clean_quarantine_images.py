@@ -1,39 +1,32 @@
 #!/usr/bin/env python3
-"""Limpeza decisiva com proteção total do interior + re-crop cirúrgico de CUT_OFF_BODY.
+"""Limpeza corretiva não-generativa com dois pipelines (line_drawing vs. photo_or_sem).
 
 Executa localmente com **0 chamadas à API do Gemini** e custo $0. Nunca
 sobrescreve os arquivos originais: salva as versões limpas em ``--output-dir``
 (padrão: ``visual_gate_out/cleaned_quarantine/``).
 
-Pipeline determinístico (sem reconstrução generativa):
-1. **Re-recorte cirúrgico (``--recrop-cutoff``):** para PNGs com veredito
-   ``CUT_OFF_BODY``, localiza PDF/página/``box_2d_raw`` no checkpoint, abre
-   apenas esses PDFs com PyMuPDF (``fitz``), expande a bounding box (+25% na
-   largura e altura, limitado às bordas da página) e renderiza em 300 DPI.
-2. **SEM / fundos escuros intencionais:** detecta e preserva os tons sem
-   binarizar nem apagar bordas.
-3. **Normalização suave de fundo:** clareia apenas papel amarelado/sujo com
-   ganho leve, sem threshold agressivo nem binarização que apague degradês,
-   hachuras, pontilhados ou ocelos.
-4. **Proteção total do interior (``mask_protegida``):**
-   - Cria máscara binária temporária (Otsu) apenas para achar o contorno externo.
-   - Remove barras de escala finas periféricas (AR > 15) apenas na máscara.
-   - Aplica fechamento/dilatação morfológica moderada apenas na máscara.
-   - Usa ``cv2.findContours(..., RETR_EXTERNAL, CHAIN_APPROX_SIMPLE)`` e preenche
-     o contorno principal com ``cv2.drawContours(..., thickness=cv2.FILLED)``.
-   - **Trava obrigatória:** dentro de ``mask_protegida``, **nenhum pixel** é
-     apagado (olhos/ocelos, sombreamento, relevo e depressões permanecem
-     100% intactos). Fora de ``mask_protegida``, pinta de branco puro ``(255,255,255)``.
-5. *Tight crop* final ao redor de ``mask_protegida`` com margem branca de ``16px``.
+Detecção automática de modalidade:
+- **Pipeline A — ``line_drawing`` (ilustrações científicas):**
+  - Normalização muito suave de fundo amarelado (sem binarizar traços).
+  - Remoção explícita de barras de escala (segmentos retos e finos com razão de
+    aspecto extrema) e pequenos componentes de texto/letras isolados nos
+    cantos/margens.
+  - Kernel morfológico reduzido (padrão ``3x3``, sem dilatação agressiva) para
+    não fundir letras (``A``, ``B``, ``1``) e barras de escala ao corpo.
+  - Proteção total do interior (``cv2.findContours(..., RETR_EXTERNAL)`` +
+    ``cv2.drawContours(..., thickness=cv2.FILLED)``): nenhum ocelo, olho,
+    pontilhado ou sombra interna é apagado.
+  - *Tight crop* final com margem branca uniforme de ``14px`` (12–16px).
+- **Pipeline B — ``photo_or_sem`` (fotografias e microscopia eletrônica SEM):**
+  - Não força fundo branco nem binariza o corpo do animal.
+  - Recorta margens/faixas externas uniformes de prancha.
+  - Detecta letras/barras de escala isoladas nos cantos/bordas externas e
+    preenche apenas essas caixas com a mediana da cor de fundo local, sem
+    alterar os pixels do espécime.
 
-Exemplos de uso:
-    python -u clean_quarantine_images.py \
-      --report-csv visual_gate_out/visual_gate_report.csv \
-      --images-dir _dataset_vlm/imagens \
-      --output-dir visual_gate_out/cleaned_quarantine \
-      --recrop-cutoff \
-      --checkpoint remediated_out/checkpoint_vlm_remediated.json \
-      --pdf-dir work/pdfs
+Suporta ``--rescue-list`` para pular automaticamente ``rejected_filenames`` e
+``--recrop-cutoff`` para re-recorte amplo (+50% / +60% no eixo longo, 300 DPI)
+dos casos ``CUT_OFF_BODY`` salvando também ``cleaned_quarantine_raw/``.
 """
 
 from __future__ import annotations
@@ -100,8 +93,30 @@ def _index_pdfs(pdf_dir: Optional[Path]) -> Dict[str, Path]:
     return index
 
 
+def _load_rescue_sets(rescue_list_path: Optional[Path]) -> Tuple[Set[str], Set[str]]:
+    """Retorna ``(rescued_lower, rejected_lower)`` a partir de ``rescue_list.json``."""
+    candidates: List[Path] = []
+    if rescue_list_path is not None:
+        candidates.append(rescue_list_path)
+    else:
+        candidates.extend([Path("visual_gate_out/rescue_list.json"), Path("rescue_list.json")])
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            rescued = {Path(str(n).strip()).name.lower() for n in data.get("rescued_filenames", []) if str(n).strip()}
+            rejected = {Path(str(n).strip()).name.lower() for n in data.get("rejected_filenames", []) if str(n).strip()}
+            return rescued, rejected
+        except Exception:
+            continue
+    return set(), set()
+
+
 def _load_checkpoint_img_lookup(checkpoint_path: Optional[Path]) -> Dict[str, Dict[str, object]]:
-    """Mapeia ``nome_png_lower -> {pdf_file, page_number, box_2d_raw}``."""
     candidates: List[Path] = []
     if checkpoint_path is not None:
         candidates.append(checkpoint_path)
@@ -156,7 +171,6 @@ def _recrop_from_pdf(
     long_axis_padding: float = 0.60,
     dpi: int = 300,
 ) -> Optional[np.ndarray]:
-    """Reabre o PDF original, expande a bbox (+50% cada lado / +60% no eixo longo) e renderiza em RGB."""
     if fitz is None or not pdf_path.is_file():
         return None
     doc = fitz.open(str(pdf_path))
@@ -191,38 +205,29 @@ def _recrop_from_pdf(
         if (nx2 - nx1) < 20 or (ny2 - ny1) < 20:
             return None
 
-        crop = img.crop((nx1, ny1, nx2, ny2))
-        return np.array(crop, dtype=np.uint8)
+        return np.array(img.crop((nx1, ny1, nx2, ny2)), dtype=np.uint8)
     finally:
         doc.close()
 
 
-def _is_dark_or_sem(gray: np.ndarray) -> bool:
-    """Detecta fotos SEM ou recortes com fundo escuro intencional."""
+def _detect_modality(rgb: np.ndarray) -> str:
+    """Classifica automaticamente em ``photo_or_sem`` ou ``line_drawing``."""
+    arr = rgb.astype(np.float32)
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     median_luma = float(np.median(gray))
-    dark_ratio = float(np.mean(gray < 100))
-    return median_luma < 145.0 or dark_ratio > 0.35
+    dark_ratio = float(np.mean(gray < 100.0))
+    if median_luma < 145.0 or dark_ratio > 0.35:
+        return "photo_or_sem"
 
-
-def _gentle_sem_preserve(rgb: np.ndarray) -> np.ndarray:
-    """Preserva tons de micrografia SEM / fundo escuro sem binarizar."""
-    arr = rgb.astype(np.float32)
-    p2 = float(np.percentile(arr, 2))
-    p98 = float(np.percentile(arr, 98))
-    if p98 - p2 < 20.0 or (p2 <= 10.0 and p98 >= 245.0):
-        return rgb.copy()
-    stretched = np.clip((arr - p2) * (255.0 / (p98 - p2)), 0.0, 255.0)
-    return np.clip(0.75 * arr + 0.25 * stretched, 0.0, 255.0).astype(np.uint8)
-
-
-def _gentle_background_normalize(rgb: np.ndarray) -> np.ndarray:
-    """Normalização MUITO suave apenas do fundo amarelado, preservando degradê/ocelos."""
-    arr = rgb.astype(np.float32)
-    bg = np.percentile(arr, 94, axis=(0, 1))
-    bg = np.clip(bg, 175.0, 255.0)
-    scale = np.clip(255.0 / bg, 1.0, 1.45)
-    # Sem threshold agressivo que coma pontilhados, sombras ou ocelos internos
-    return np.clip(arr * scale, 0.0, 255.0).astype(np.uint8)
+    # Fotos coloridas com fundo contínuo (ex.: espécime em estereomicroscópio)
+    c_max = arr.max(axis=2)
+    c_min = arr.min(axis=2)
+    sat = np.where(c_max > 0, (c_max - c_min) / np.maximum(c_max, 1.0), 0.0)
+    mean_sat = float(np.mean(sat))
+    midtone_ratio = float(np.mean((gray > 60.0) & (gray < 215.0)))
+    if mean_sat > 0.14 and midtone_ratio > 0.22:
+        return "photo_or_sem"
+    return "line_drawing"
 
 
 def _otsu_threshold(gray: np.ndarray) -> int:
@@ -293,59 +298,111 @@ def _connected_components(mask: np.ndarray) -> Tuple[int, np.ndarray, np.ndarray
     return _connected_components_fallback(mask)
 
 
-def _strip_peripheral_scale_bars_from_mask(ink_mask: np.ndarray) -> Tuple[np.ndarray, int]:
-    """Remove retas longas e finas (AR > 15) apenas na máscara temporária."""
+def _gentle_background_normalize(rgb: np.ndarray) -> np.ndarray:
+    """Normalização suave de fundo amarelado preservando ocelos e degradês."""
+    arr = rgb.astype(np.float32)
+    bg = np.percentile(arr, 94, axis=(0, 1))
+    bg = np.clip(bg, 175.0, 255.0)
+    scale = np.clip(255.0 / bg, 1.0, 1.45)
+    return np.clip(arr * scale, 0.0, 255.0).astype(np.uint8)
+
+
+def _remove_bars_and_corner_text_from_mask(ink_mask: np.ndarray) -> Tuple[np.ndarray, int, int]:
+    """Remove barras de escala (AR >= 12) e letras isoladas nos cantos/margens na máscara."""
     h, w = ink_mask.shape
     num_labels, labels, stats = _connected_components(ink_mask)
     if num_labels <= 1:
-        return ink_mask, 0
+        return ink_mask, 0, 0
 
-    band_y = max(12, int(h * 0.22))
-    band_x = max(12, int(w * 0.22))
-    remove_ids: List[int] = []
+    comp_areas = stats[1:, 4]
+    max_area = int(comp_areas.max()) if comp_areas.size else 0
+    band_y = max(14, int(h * 0.22))
+    band_x = max(14, int(w * 0.22))
+    corner_y = max(18, int(h * 0.25))
+    corner_x = max(18, int(w * 0.25))
+
+    bar_ids: List[int] = []
+    letter_ids: List[int] = []
     for lbl in range(1, num_labels):
-        x, y, bw, bh, _ = [int(v) for v in stats[lbl]]
-        if bw <= 0 or bh <= 0:
+        x, y, bw, bh, area = [int(v) for v in stats[lbl]]
+        if bw <= 0 or bh <= 0 or area < 4:
             continue
-        is_horiz = bw >= 15 * bh and bw >= max(35, int(w * 0.08))
-        is_vert = bh >= 15 * bw and bh >= max(35, int(h * 0.08))
-        if not (is_horiz or is_vert):
+        is_horiz_bar = bw >= 12 * bh and bw >= max(30, int(w * 0.07))
+        is_vert_bar = bh >= 12 * bw and bh >= max(30, int(h * 0.07))
+        in_border_band = (
+            (y + bh) <= band_y or y >= (h - band_y) or (x + bw) <= band_x or x >= (w - band_x)
+        )
+        if (is_horiz_bar or is_vert_bar) and in_border_band:
+            bar_ids.append(lbl)
             continue
-        if (y + bh) <= band_y or y >= (h - band_y) or (x + bw) <= band_x or x >= (w - band_x):
-            remove_ids.append(lbl)
 
-    if not remove_ids:
-        return ink_mask, 0
+        # Pequenos componentes de texto/letras isolados nos cantos ou margens extremas
+        in_corner = (
+            (x + bw <= corner_x or x >= w - corner_x)
+            and (y + bh <= corner_y or y >= h - corner_y)
+        )
+        in_tight_margin = (
+            (y + bh) <= max(12, int(h * 0.12))
+            or y >= (h - max(12, int(h * 0.12)))
+            or (x + bw) <= max(12, int(w * 0.12))
+            or x >= (w - max(12, int(w * 0.12)))
+        )
+        is_small_glyph = (
+            area <= max(650, int(max_area * 0.025))
+            and max(bw, bh) <= max(48, int(min(h, w) * 0.14))
+        )
+        if is_small_glyph and (in_corner or in_tight_margin):
+            letter_ids.append(lbl)
+
+    if not bar_ids and not letter_ids:
+        return ink_mask, 0, 0
     out = ink_mask.copy()
-    out[np.isin(labels, remove_ids)] = 0
-    return out, len(remove_ids)
+    if bar_ids:
+        out[np.isin(labels, bar_ids)] = 0
+    if letter_ids:
+        out[np.isin(labels, letter_ids)] = 0
+    return out, len(bar_ids), len(letter_ids)
 
 
-def _build_protected_interior_mask(
-    gray: np.ndarray,
-    kernel_size: int = 7,
-) -> Tuple[np.ndarray, int, int]:
-    """Constrói ``mask_protegida`` (contorno externo preenchido com RETR_EXTERNAL).
+def _tight_crop_by_mask(rgb: np.ndarray, mask: np.ndarray, margin_px: int = 14) -> np.ndarray:
+    ys, xs = np.where(mask > 0)
+    if xs.size == 0 or ys.size == 0:
+        return rgb
+    h, w = mask.shape
+    m = max(0, int(margin_px))
+    return rgb[max(0, int(ys.min()) - m) : min(h, int(ys.max()) + 1 + m), max(0, int(xs.min()) - m) : min(w, int(xs.max()) + 1 + m)]
 
-    Retorna ``(mask_protegida_uint8, removed_bars, other_components_count)``.
-    Dentro de ``mask_protegida == 255``, nenhum pixel do animal pode ser apagado.
-    """
-    h, w = gray.shape
-    thr = max(_otsu_threshold(gray), 210)
-    ink_mask = (gray < thr).astype(np.uint8)
-    ink_no_bars, removed_bars = _strip_peripheral_scale_bars_from_mask(ink_mask)
 
+def _clean_line_drawing(
+    rgb: np.ndarray,
+    kernel_size: int = 3,
+    crop_margin_px: int = 14,
+) -> Dict[str, object]:
+    """Pipeline A: protege interior (RETR_EXTERNAL + FILLED), remove letras/escalas e faz tight crop."""
+    norm = _gentle_background_normalize(rgb)
+    gray_u8 = (0.299 * norm[:, :, 0] + 0.587 * norm[:, :, 1] + 0.114 * norm[:, :, 2]).astype(np.uint8)
+    h, w = gray_u8.shape
+
+    thr = max(_otsu_threshold(gray_u8), 210)
+    ink_mask = (gray_u8 < thr).astype(np.uint8)
+    ink_clean, removed_bars, removed_letters = _remove_bars_and_corner_text_from_mask(ink_mask)
+
+    # Kernel reduzido (3x3 padrão): não funde letras A/B/1 e barras próximas ao corpo
     k = max(3, int(kernel_size) | 1)
     if cv2 is not None:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        closed = cv2.morphologyEx(ink_no_bars, cv2.MORPH_CLOSE, kernel, iterations=1)
-        dil_k = max(3, (k - 2) | 1)
-        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
-        connected = cv2.dilate(closed, dil_kernel, iterations=1)
-
-        contours, _ = cv2.findContours(connected, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        closed = cv2.morphologyEx(ink_clean, cv2.MORPH_CLOSE, kernel, iterations=1)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
-            return np.full((h, w), 255, dtype=np.uint8), removed_bars, 0
+            return {
+                "image": norm,
+                "mode": "line_drawing",
+                "removed_components": removed_bars + removed_letters,
+                "removed_bars": removed_bars,
+                "removed_letters": removed_letters,
+                "removed_pixels": 0,
+                "removed_area_pct": 0.0,
+            }
 
         img_cx, img_cy = w / 2.0, h / 2.0
         max_dist = float(np.hypot(img_cx, img_cy)) or 1.0
@@ -357,7 +414,7 @@ def _build_protected_interior_mask(
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
             ar = bw / float(max(1, bh))
-            if (ar > 20.0 or ar < 0.05) and area < (h * w * 0.08):
+            if (ar > 18.0 or ar < 0.055) and area < (h * w * 0.08):
                 continue
             cx = x + bw / 2.0
             cy = y + bh / 2.0
@@ -372,84 +429,155 @@ def _build_protected_interior_mask(
 
         mask_protegida = np.zeros((h, w), dtype=np.uint8)
         cv2.drawContours(mask_protegida, [contours[best_idx]], -1, 255, thickness=cv2.FILLED)
-        other_count = max(0, len(contours) - 1) + removed_bars
-        return mask_protegida, removed_bars, other_count
+        other_comps = max(0, len(contours) - 1) + removed_bars + removed_letters
+    else:
+        num_labels, labels, stats = _connected_components(ink_clean)
+        if num_labels <= 1:
+            mask_protegida = np.full((h, w), 255, dtype=np.uint8)
+            other_comps = removed_bars + removed_letters
+        else:
+            main_lbl = int(np.argmax(stats[1:, 4])) + 1
+            mask_protegida = ((labels == main_lbl).astype(np.uint8)) * 255
+            other_comps = max(0, num_labels - 2) + removed_bars + removed_letters
 
-    # Fallback sem OpenCV: mantém maior componente (não ideal, avisa usuário)
-    num_labels, labels, stats = _connected_components(ink_no_bars)
-    if num_labels <= 1:
-        return np.full((h, w), 255, dtype=np.uint8), removed_bars, 0
-    areas = stats[1:, 4]
-    main_lbl = int(np.argmax(areas)) + 1
-    mask_protegida = ((labels == main_lbl).astype(np.uint8)) * 255
-    other_count = max(0, num_labels - 2) + removed_bars
-    return mask_protegida, removed_bars, other_count
-
-
-def _tight_crop_by_mask(rgb: np.ndarray, mask_protegida: np.ndarray, margin_px: int = 16) -> np.ndarray:
-    """Recorta o branco excedente usando ``mask_protegida`` com margem limpa."""
-    ys, xs = np.where(mask_protegida > 0)
-    if xs.size == 0 or ys.size == 0:
-        return rgb
-    h, w = mask_protegida.shape
-    m = max(0, int(margin_px))
-    x1 = max(0, int(xs.min()) - m)
-    y1 = max(0, int(ys.min()) - m)
-    x2 = min(w, int(xs.max()) + 1 + m)
-    y2 = min(h, int(ys.max()) + 1 + m)
-    return rgb[y1:y2, x1:x2]
-
-
-def clean_array_preserve_interior(
-    rgb: np.ndarray,
-    kernel_size: int = 7,
-    crop_margin_px: int = 16,
-) -> Tuple[np.ndarray, str, int, int, int, float]:
-    """Limpa apenas fora de ``mask_protegida`` mantendo o interior 100% intacto."""
-    gray_orig = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-    if _is_dark_or_sem(gray_orig):
-        return _gentle_sem_preserve(rgb), "sem_preserved", 0, 0, 0, 0.0
-
-    # Normalização suave: preserva ocelos, pontilhados, hachuras e degradês
-    norm = _gentle_background_normalize(rgb)
-    gray_u8 = (0.299 * norm[:, :, 0] + 0.587 * norm[:, :, 1] + 0.114 * norm[:, :, 2]).astype(np.uint8)
-    mask_protegida, removed_bars, other_comps = _build_protected_interior_mask(gray_u8, kernel_size=kernel_size)
-
-    # Trava obrigatória: fora de mask_protegida -> branco puro; dentro -> tons originais suaves
     ink_ref = (gray_u8 < 220).astype(np.uint8)
-    total_ink_before = int(ink_ref.sum())
+    total_ink = int(ink_ref.sum())
     outside = mask_protegida == 0
-    removed_pixels = int(ink_ref[outside].sum())
-    removed_pct = (removed_pixels / float(total_ink_before) * 100.0) if total_ink_before > 0 else 0.0
+    removed_px = int(ink_ref[outside].sum())
+    removed_pct = (removed_px / float(total_ink) * 100.0) if total_ink > 0 else 0.0
 
     cleaned_full = norm.copy()
     cleaned_full[outside] = 255
     cleaned = _tight_crop_by_mask(cleaned_full, mask_protegida, margin_px=crop_margin_px)
-    return cleaned, "cleaned_interior_protected", other_comps, removed_bars, removed_pixels, removed_pct
+    return {
+        "image": cleaned,
+        "mode": "line_drawing",
+        "removed_components": other_comps,
+        "removed_bars": removed_bars,
+        "removed_letters": removed_letters,
+        "removed_pixels": removed_px,
+        "removed_area_pct": round(removed_pct, 2),
+    }
+
+
+def _auto_trim_uniform_plate_borders(rgb: np.ndarray, margin_px: int = 8) -> np.ndarray:
+    """Recorta apenas faixas externas uniformes de prancha (sem alterar o espécime)."""
+    h, w, _ = rgb.shape
+    if h < 40 or w < 40:
+        return rgb
+    gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+
+    def _is_uniform_strip(line_vals: np.ndarray) -> bool:
+        return float(np.std(line_vals)) < 8.5 and (float(np.mean(line_vals)) > 235.0 or float(np.mean(line_vals)) < 22.0)
+
+    top = 0
+    while top < int(h * 0.18) and _is_uniform_strip(gray[top, :]):
+        top += 1
+    bottom = h - 1
+    while bottom > int(h * 0.82) and _is_uniform_strip(gray[bottom, :]):
+        bottom -= 1
+    left = 0
+    while left < int(w * 0.18) and _is_uniform_strip(gray[:, left]):
+        left += 1
+    right = w - 1
+    while right > int(w * 0.82) and _is_uniform_strip(gray[:, right]):
+        right -= 1
+
+    y1 = max(0, top - margin_px)
+    y2 = min(h, bottom + 1 + margin_px)
+    x1 = max(0, left - margin_px)
+    x2 = min(w, right + 1 + margin_px)
+    if (y2 - y1) < int(h * 0.4) or (x2 - x1) < int(w * 0.4):
+        return rgb
+    return rgb[y1:y2, x1:x2]
+
+
+def _clean_photo_or_sem(rgb: np.ndarray) -> Dict[str, object]:
+    """Pipeline B: recorta margens externas e apaga letras/escalas nos cantos pela mediana local."""
+    trimmed = _auto_trim_uniform_plate_borders(rgb, margin_px=6)
+    out = trimmed.copy()
+    h, w, _ = out.shape
+    gray = 0.299 * out[:, :, 0] + 0.587 * out[:, :, 1] + 0.114 * out[:, :, 2]
+    median_bg = float(np.median(gray))
+
+    # Destaca apenas anotações de altíssimo contraste (branco puro sobre fundo escuro ou preto sobre fundo claro)
+    if median_bg < 145.0:
+        annot_mask = (gray > max(215.0, median_bg + 80.0)).astype(np.uint8)
+    else:
+        annot_mask = (gray < min(45.0, median_bg - 110.0)).astype(np.uint8)
+
+    num_labels, _, stats = _connected_components(annot_mask)
+    corner_x = max(20, int(w * 0.22))
+    corner_y = max(20, int(h * 0.22))
+    edge_band = max(14, int(min(h, w) * 0.14))
+
+    removed_bars = 0
+    removed_letters = 0
+    removed_px = 0
+
+    for lbl in range(1, num_labels):
+        x, y, bw, bh, area = [int(v) for v in stats[lbl]]
+        if area < 6 or bw <= 0 or bh <= 0:
+            continue
+        in_corner = (x + bw <= corner_x or x >= w - corner_x) and (y + bh <= corner_y or y >= h - corner_y)
+        in_edge = (y + bh <= edge_band or y >= h - edge_band or x + bw <= edge_band or x >= w - edge_band)
+        is_scale_bar = (bw >= 10 * bh and bw >= 25) or (bh >= 10 * bw and bh >= 25)
+        is_letter = area <= 900 and max(bw, bh) <= max(44, int(min(h, w) * 0.12))
+
+        if (is_scale_bar and in_edge) or (is_letter and in_corner):
+            # Preenchimento conservador pela mediana da cor de fundo local ao redor da caixa
+            rx1, ry1 = max(0, x - 6), max(0, y - 6)
+            rx2, ry2 = min(w, x + bw + 6), min(h, y + bh + 6)
+            ring = out[ry1:ry2, rx1:rx2].copy()
+            ring_mask = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
+            ring_mask[(y - ry1) : (y + bh - ry1), (x - rx1) : (x + bw - rx1)] = False
+            ring_pixels = ring[ring_mask]
+            if ring_pixels.size == 0:
+                continue
+            local_med = np.median(ring_pixels, axis=0).astype(np.uint8)
+            out[max(0, y - 1) : min(h, y + bh + 1), max(0, x - 1) : min(w, x + bw + 1)] = local_med
+            removed_px += area
+            if is_scale_bar:
+                removed_bars += 1
+            else:
+                removed_letters += 1
+
+    total_px = max(1, h * w)
+    return {
+        "image": out,
+        "mode": "photo_or_sem",
+        "removed_components": removed_bars + removed_letters,
+        "removed_bars": removed_bars,
+        "removed_letters": removed_letters,
+        "removed_pixels": removed_px,
+        "removed_area_pct": round(removed_px / float(total_px) * 100.0, 2),
+    }
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Limpeza decisiva com proteção total do interior (RETR_EXTERNAL+FILLED) e re-crop cirúrgico de CUT_OFF_BODY."
+        description="Limpeza corretiva não-generativa com dois pipelines (line_drawing vs. photo_or_sem)."
     )
     parser.add_argument("--report-csv", type=Path, default=Path("visual_gate_out/visual_gate_report.csv"))
     parser.add_argument("--images-dir", type=Path, default=Path("work/imgs"))
     parser.add_argument("--output-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine"))
-    parser.add_argument("--raw-recrop-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine_raw"), help="Pasta onde os re-crops brutos (sem máscara OpenCV) de CUT_OFF_BODY são salvos.")
-    parser.add_argument("--include-all", action="store_true", help="Inclui todos os REJECT (inclusive NON_WHOLE_BODY_LABEL).")
-    parser.add_argument("--kernel-size", type=int, default=7, help="Kernel morfológico (ex.: 5, 7 ou 9).")
-    parser.add_argument("--crop-margin-px", type=int, default=16, help="Margem branca final do tight crop (12–20px).")
-    parser.add_argument("--recrop-cutoff", action="store_true", help="Reabre apenas os PDFs de CUT_OFF_BODY e re-recorta com padding amplo adaptativo.")
-    parser.add_argument("--checkpoint", type=Path, default=None, help="Checkpoint JSON (com img_records e box_2d_raw) para --recrop-cutoff.")
-    parser.add_argument("--pdf-dir", type=Path, default=Path("work/pdfs"), help="Pasta com os PDFs originais para --recrop-cutoff.")
-    parser.add_argument("--recrop-padding", type=float, default=0.50, help="Padding extra em cada lado no eixo curto (padrão: 0.50 = +50%%).")
-    parser.add_argument("--recrop-long-axis-padding", type=float, default=0.60, help="Padding extra em cada lado no eixo mais longo (padrão: 0.60 = +60%%).")
-    parser.add_argument("--recrop-dpi", type=int, default=300, help="Resolução de renderização no re-crop (padrão: 300 DPI).")
+    parser.add_argument("--raw-recrop-dir", type=Path, default=Path("visual_gate_out/cleaned_quarantine_raw"))
+    parser.add_argument("--rescue-list", type=Path, default=None, help="Opcional: rescue_list.json (pula rejected_filenames e inclui rescued_filenames).")
+    parser.add_argument("--include-all", action="store_true")
+    parser.add_argument("--kernel-size", type=int, default=3, help="Kernel morfológico reduzido para line_drawing (padrão: 3).")
+    parser.add_argument("--crop-margin-px", type=int, default=14, help="Margem branca final do tight crop (12–16px).")
+    parser.add_argument("--recrop-cutoff", action="store_true")
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--pdf-dir", type=Path, default=Path("work/pdfs"))
+    parser.add_argument("--recrop-padding", type=float, default=0.50)
+    parser.add_argument("--recrop-long-axis-padding", type=float, default=0.60)
+    parser.add_argument("--recrop-dpi", type=int, default=300)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     rows = _read_csv(args.report_csv)
     image_index = _index_local_images(args.images_dir)
+    rescued_lower, rejected_lower = _load_rescue_sets(args.rescue_list)
     recoverable: Set[str] = set(DEFAULT_RECOVERABLE_VERDICTS)
 
     ckpt_lookup: Dict[str, Dict[str, object]] = {}
@@ -457,37 +585,45 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     if args.recrop_cutoff:
         ckpt_lookup = _load_checkpoint_img_lookup(args.checkpoint)
         pdf_index = _index_pdfs(args.pdf_dir)
-        print(
-            f"🔎 Re-crop CUT_OFF_BODY ativo: {len(ckpt_lookup)} registros no checkpoint | "
-            f"{len(pdf_index)} PDFs em {args.pdf_dir} | "
-            f"padding=+{int(args.recrop_padding * 100)}% / +{int(args.recrop_long_axis_padding * 100)}% eixo longo | "
-            f"raw_out={args.raw_recrop_dir}"
-        )
 
     seen: Set[str] = set()
     targets: List[Tuple[str, str, Path]] = []
+    skipped_rejected = 0
     missing = 0
     for row in rows:
         status = _clean_str(row.get("final_status")).upper()
         verdict = _clean_str(row.get("final_verdict")).upper() or "UNKNOWN"
-        if status != "REJECT":
-            continue
-        if not args.include_all and verdict not in recoverable:
-            continue
         fname = Path(_clean_str(row.get("image_file"))).name
-        if not fname or fname.lower() in seen:
+        if not fname:
             continue
-        seen.add(fname.lower())
-        src = image_index.get(fname.lower())
+        low = fname.lower()
+        if low in seen:
+            continue
+
+        is_rescued = low in rescued_lower
+        if not is_rescued:
+            if status != "REJECT":
+                continue
+            if not args.include_all and verdict not in recoverable:
+                continue
+
+        if low in rejected_lower:
+            skipped_rejected += 1
+            seen.add(low)
+            continue
+
+        src = image_index.get(low)
         if src is None:
             missing += 1
+            seen.add(low)
             continue
+        seen.add(low)
         targets.append((fname, verdict, src))
 
     engine = f"OpenCV {cv2.__version__}" if cv2 is not None else "NumPy fallback"
     print(
-        f"🧼 Limpeza com proteção total do interior: {len(targets)} PNG(s) | motor: {engine} "
-        f"| kernel={args.kernel_size} | margin={args.crop_margin_px}px | ausentes: {missing}"
+        f"🧼 Pipeline A/B ativo: {len(targets)} PNG(s) | pulados (rejected_filenames): {skipped_rejected} "
+        f"| rescued_filenames: {len(rescued_lower)} | motor: {engine} | kernel={args.kernel_size} | margin={args.crop_margin_px}px"
     )
 
     report_out: List[Dict[str, object]] = []
@@ -495,15 +631,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     recrop_status_counts: Counter[str] = Counter()
     total_comps = 0
     total_bars = 0
+    total_letters = 0
     total_pixels = 0
-    total_pct = 0.0
-    cleaned_count = 0
-    recropped_count = 0
 
     for idx, (fname, verdict, src) in enumerate(targets, 1):
         with Image.open(src) as im_orig:
-            orig_w, orig_h = im_orig.size
-            orig_size_str = f"{orig_w}x{orig_h}"
+            orig_size_str = f"{im_orig.size[0]}x{im_orig.size[1]}"
             orig_rgb = np.array(im_orig.convert("RGB"), dtype=np.uint8)
 
         recropped = False
@@ -535,7 +668,6 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                         rgb_in = recrop_arr
                         recropped = True
                         recrop_status = "RECROP_OK"
-                        recropped_count += 1
                         raw_recrop_size = f"{recrop_arr.shape[1]}x{recrop_arr.shape[0]}"
                         if not args.dry_run:
                             args.raw_recrop_dir.mkdir(parents=True, exist_ok=True)
@@ -544,47 +676,47 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                             )
                     else:
                         recrop_status = "RECROP_SKIP_RENDER_ERROR"
-                        print(f"  ⚠️ RECROP_SKIP_RENDER_ERROR | {fname} | pdf={pdf_name} p.{meta['page_number']}")
             recrop_status_counts[recrop_status] += 1
 
-        cleaned, mode, other_comps, removed_bars, removed_px, removed_pct = clean_array_preserve_interior(
-            rgb_in,
-            kernel_size=args.kernel_size,
-            crop_margin_px=args.crop_margin_px,
-        )
+        modality = _detect_modality(rgb_in)
+        if modality == "photo_or_sem":
+            res = _clean_photo_or_sem(rgb_in)
+        else:
+            res = _clean_line_drawing(rgb_in, kernel_size=args.kernel_size, crop_margin_px=args.crop_margin_px)
+
+        cleaned: np.ndarray = res["image"]  # type: ignore[assignment]
         clean_size_str = f"{cleaned.shape[1]}x{cleaned.shape[0]}"
-
-        if args.recrop_cutoff and verdict == "CUT_OFF_BODY" and recrop_status == "RECROP_OK":
-            print(
-                f"  ✅ RECROP_OK | {fname} | old={orig_size_str} -> raw={raw_recrop_size} -> "
-                f"clean={clean_size_str} (tinta_removida={removed_pct:.1f}%)"
-            )
-
         dst = args.output_dir / fname
         if not args.dry_run:
             dst.parent.mkdir(parents=True, exist_ok=True)
             Image.fromarray(cleaned, mode="RGB").save(dst, format="PNG", optimize=True)
 
+        mode = str(res["mode"])
         modes[mode] += 1
-        total_comps += other_comps
-        total_bars += removed_bars
-        total_pixels += removed_px
-        if mode == "cleaned_interior_protected":
-            cleaned_count += 1
-            total_pct += removed_pct
+        total_comps += int(res["removed_components"])
+        total_bars += int(res["removed_bars"])
+        total_letters += int(res["removed_letters"])
+        total_pixels += int(res["removed_pixels"])
+
+        if args.recrop_cutoff and verdict == "CUT_OFF_BODY" and recrop_status == "RECROP_OK":
+            print(
+                f"  ✅ RECROP_OK | {fname} | {mode} | old={orig_size_str} -> raw={raw_recrop_size} -> clean={clean_size_str}"
+            )
 
         report_out.append({
             "image_file": fname,
             "verdict": verdict,
             "mode": mode,
+            "is_rescued": "SIM" if fname.lower() in rescued_lower else "NÃO",
             "recropped_cutoff": "SIM" if recropped else "NÃO",
             "recrop_status": recrop_status,
             "orig_size": orig_size_str,
             "raw_recrop_size": raw_recrop_size,
-            "removed_components": other_comps,
-            "removed_bars": removed_bars,
-            "removed_pixels": removed_px,
-            "removed_area_pct": round(removed_pct, 2),
+            "removed_components": res["removed_components"],
+            "removed_bars": res["removed_bars"],
+            "removed_letters": res["removed_letters"],
+            "removed_pixels": res["removed_pixels"],
+            "removed_area_pct": res["removed_area_pct"],
             "output_size": clean_size_str,
             "output_path": str(dst),
         })
@@ -600,12 +732,14 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 "image_file",
                 "verdict",
                 "mode",
+                "is_rescued",
                 "recropped_cutoff",
                 "recrop_status",
                 "orig_size",
                 "raw_recrop_size",
                 "removed_components",
                 "removed_bars",
+                "removed_letters",
                 "removed_pixels",
                 "removed_area_pct",
                 "output_size",
@@ -615,21 +749,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         writer.writeheader()
         writer.writerows(report_out)
 
-    avg_comps = (total_comps / cleaned_count) if cleaned_count else 0.0
-    avg_px = (total_pixels / cleaned_count) if cleaned_count else 0.0
-    avg_pct = (total_pct / cleaned_count) if cleaned_count else 0.0
-
     print("=" * 68)
-    print("LIMPEZA CONCLUÍDA — INTERIOR 100% PROTEGIDO (0 CHAMADAS GEMINI)")
+    print("LIMPEZA A/B CONCLUÍDA (0 CHAMADAS GEMINI)")
     print("=" * 68)
-    print(f"Processadas: {len(targets)} | Modos: {dict(modes)}")
+    print(f"Processadas: {len(targets)} | Puladas (descartadas): {skipped_rejected}")
+    print(f"Modalidades: line_drawing={modes['line_drawing']} | photo_or_sem={modes['photo_or_sem']}")
     if args.recrop_cutoff:
         print(f"Status CUT_OFF_BODY: {dict(recrop_status_counts)}")
-        print(f"Re-crops brutos salvos em: {args.raw_recrop_dir} ({recropped_count})")
-    print(f"Contornos externos removidos:       {total_comps} (média: {avg_comps:.1f} / img limpa)")
-    print(f"Barras de escala explícitas:        {total_bars}")
-    print(f"Pixels de tinta removidos (fora):   {total_pixels:,} (média: {avg_px:,.0f} px / img | {avg_pct:.1f}%)")
-    print(f"Saída:     {args.output_dir}")
+    print(f"Barras de escala removidas:       {total_bars}")
+    print(f"Letras/textos de canto removidos: {total_letters}")
+    print(f"Total de componentes removidos:   {total_comps}")
+    print(f"Total de pixels removidos:        {total_pixels:,}")
     print(f"Relatório: {csv_out}")
     print("=" * 68)
     return 0

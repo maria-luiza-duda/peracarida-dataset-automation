@@ -736,8 +736,8 @@ def render_html(
         const metaLine = [it.order, it.species].filter(Boolean).join(" — ") || "Espécie não informada";
         const remTag = it.removed_components && Number(it.removed_components) > 0
           ? `<span>-${{escapeHtml(it.removed_components)}} frag.</span>` : "";
-        const semBadge = it.clean_mode === "sem_preserved"
-          ? `<span class="badge badge-sem">SEM / tons preservados</span>` : "";
+        const semBadge = (it.clean_mode === "sem_preserved" || it.clean_mode === "photo_or_sem")
+          ? `<span class="badge badge-sem">Foto / SEM (tons preservados)</span>` : "";
         const rawBadge = useRawRecrop
           ? `<span class="badge" style="background:#dbeafe;color:#1e40af;">Re-crop bruto disponível</span>` : "";
 

@@ -1,6 +1,5 @@
 {
   "rescued_filenames": [
-    "043c2b1e_p010_Podocerus_akanthius_dorsal_body_B.png",
     "0d4bdda9_p004_Uromunna_naherba_dorsal_body_A.png",
     "13643501_p003_Caprella_hakuhoae_lateral_body_b2.png",
     "1f1eab77_p005_Paranthura_oriens_lateral_body_B.png",
@@ -57,6 +56,7 @@
     "7b7bd3ba_p027_Natatolana_brucei_lateral_body_b1.png",
     "7b7bd3ba_p030_Natatolana_buzwilsoni_lateral_body_b1.png",
     "7b7bd3ba_p039_Natatolana_debrae_lateral_body_b1.png",
+    "838b1edb_p004_Idiomysis_bumbumiensis_dorsal_body_B.png",
     "91c6c117_p010_Metacirolana_agujae_lateral_body_32.png",
     "94784e58_p004_Ampelisca_troncosoi_lateral_body_a.png",
     "94784e58_p004_Ampelisca_troncosoi_lateral_body_b.png",
@@ -66,6 +66,7 @@
     "b83db562_p003_Calabozoa_pellucida_dorsal_body_b3.png",
     "b83db562_p003_Jaera_istri_dorsal_body_b2.png",
     "b83db562_p012_Tylos_ponticus_lateral_body_b1.png",
+    "b83db562_p015_Mesoniscus_alpicola_dorsal_body_b1.png",
     "b83db562_p023_Androdeloscia_monstrousa_lateral_body_b1.png",
     "c4374f3d_p004_Mothocya_plagulophora_dorsal_body_A.png",
     "c4374f3d_p007_Mothocya_renardi_dorsal_body_A.png",
@@ -101,10 +102,10 @@
     "ea55144a_p008_Eoniphargus_toriii_lateral_body_A.png",
     "eb873a04_p010_Lucasioides_dianensis_dorsal_body_A.png",
     "fd6ad7d1_p004_Ceratocumatidae_lateral_body_b3.png",
-    "fd6ad7d1_p004_Diastylidae_lateral_body_b8.png"
+    "fd6ad7d1_p004_Diastylidae_lateral_body_b8.png",
+    "fd6ad7d1_p004_Makrokylindrus_itoi_lateral_body_b7.png"
   ],
   "source_choice": {
-    "043c2b1e_p010_Podocerus_akanthius_dorsal_body_B.png": "cleaned",
     "0d4bdda9_p004_Uromunna_naherba_dorsal_body_A.png": "cleaned",
     "13643501_p003_Caprella_hakuhoae_lateral_body_b2.png": "cleaned",
     "1f1eab77_p005_Paranthura_oriens_lateral_body_B.png": "cleaned",
@@ -161,6 +162,7 @@
     "7b7bd3ba_p027_Natatolana_brucei_lateral_body_b1.png": "cleaned",
     "7b7bd3ba_p030_Natatolana_buzwilsoni_lateral_body_b1.png": "cleaned",
     "7b7bd3ba_p039_Natatolana_debrae_lateral_body_b1.png": "cleaned",
+    "838b1edb_p004_Idiomysis_bumbumiensis_dorsal_body_B.png": "cleaned",
     "91c6c117_p010_Metacirolana_agujae_lateral_body_32.png": "cleaned",
     "94784e58_p004_Ampelisca_troncosoi_lateral_body_a.png": "cleaned",
     "94784e58_p004_Ampelisca_troncosoi_lateral_body_b.png": "cleaned",
@@ -170,6 +172,7 @@
     "b83db562_p003_Calabozoa_pellucida_dorsal_body_b3.png": "cleaned",
     "b83db562_p003_Jaera_istri_dorsal_body_b2.png": "cleaned",
     "b83db562_p012_Tylos_ponticus_lateral_body_b1.png": "cleaned",
+    "b83db562_p015_Mesoniscus_alpicola_dorsal_body_b1.png": "cleaned",
     "b83db562_p023_Androdeloscia_monstrousa_lateral_body_b1.png": "cleaned",
     "c4374f3d_p004_Mothocya_plagulophora_dorsal_body_A.png": "cleaned",
     "c4374f3d_p007_Mothocya_renardi_dorsal_body_A.png": "cleaned",
@@ -205,7 +208,36 @@
     "ea55144a_p008_Eoniphargus_toriii_lateral_body_A.png": "cleaned",
     "eb873a04_p010_Lucasioides_dianensis_dorsal_body_A.png": "cleaned",
     "fd6ad7d1_p004_Ceratocumatidae_lateral_body_b3.png": "cleaned",
-    "fd6ad7d1_p004_Diastylidae_lateral_body_b8.png": "cleaned"
+    "fd6ad7d1_p004_Diastylidae_lateral_body_b8.png": "cleaned",
+    "fd6ad7d1_p004_Makrokylindrus_itoi_lateral_body_b7.png": "cleaned"
   },
-  "updated_at": "2026-12-30T23:49:56.343Z"
+  "rejected_filenames": [
+    "1f1eab77_p003_sp_dorsal_body_A.png",
+    "1f1eab77_p003_sp_dorsal_body_B.png",
+    "1f1eab77_p003_sp_dorsal_body_C.png",
+    "1f1eab77_p003_sp_dorsal_body_D.png",
+    "1f1eab77_p003_sp_dorsal_body_E.png",
+    "3b5f56f7_p015_Nicon_salinus_dorsal_body_A.png",
+    "6aa5ff80_p024_Nannastacus_muelleri_dorsal_body_C.png",
+    "79f25266_p009_Caecocassidias_patagonica_lateral_body_b2.png",
+    "838b1edb_p004_Idiomysis_bumbumiensis_dorsal_body_C.png",
+    "ab9f2f75_p006_Campylaspis_bicurvata_lateral_body_C.png",
+    "cf0418c1_p007_Eocuma_gorgasiae_dorsal_body_b.png",
+    "cf0418c1_p007_Eocuma_gorgasiae_lateral_body_a.png",
+    "cf0418c1_p013_Campylaspis_aff_akabensis_dorsal_body_b.png",
+    "cf0418c1_p013_Campylaspis_aff_akabensis_lateral_body_a.png",
+    "fd6ad7d1_p003_Makrokylindrus_itoi_lateral_body_H.png",
+    "fd6ad7d1_p004_Bodotriidae_lateral_body_b9.png",
+    "fd6ad7d1_p004_Gynodiastylidae_lateral_body_b5.png",
+    "fd6ad7d1_p004_Lampropidae_lateral_body_b4.png",
+    "fd6ad7d1_p004_Leuconidae_lateral_body_b10.png",
+    "fd6ad7d1_p004_Marmacuma_samimei_lateral_body_b11.png",
+    "fd6ad7d1_p004_Nannastacidae_lateral_body_b12.png",
+    "fd6ad7d1_p004_Peracarida_lateral_body_b1.png",
+    "fd6ad7d1_p004_Pseudocumatidae_lateral_body_b6.png",
+    "fec75237_p004_Cirripedia_dorsal_body_A.png",
+    "fec75237_p004_Phronimidae_dorsal_body_B.png",
+    "fec75237_p004_Phronimidae_lateral_body_B.png"
+  ],
+  "updated_at": "2026-12-31T00:13:32.390Z"
 }
