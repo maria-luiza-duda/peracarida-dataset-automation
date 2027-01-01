@@ -98,6 +98,7 @@ def _read_csv(path: Optional[Path]) -> List[Dict[str, str]]:
 def _load_blocked_pngs(
     quarantine_path: Optional[Path],
     visual_gate_path: Optional[Path],
+    rescue_list_path: Optional[Path] = None,
 ) -> Set[str]:
     blocked: Set[str] = set()
     if quarantine_path is not None and quarantine_path.is_file():
@@ -119,6 +120,30 @@ def _load_blocked_pngs(
                         blocked.add(Path(fname).name.lower())
         except Exception as exc:
             print(f"  ⚠️ Falha ao ler {visual_gate_path}: {str(exc)[:120]}")
+
+    # Desbloqueia imagens oficialmente resgatadas via rescue_list.json
+    candidates: List[Path] = []
+    if rescue_list_path is not None:
+        candidates.append(rescue_list_path)
+    else:
+        candidates.extend([Path("visual_gate_out/rescue_list.json"), Path("rescue_list.json")])
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            rdata = json.loads(cand.read_text(encoding="utf-8"))
+            rescued = {
+                Path(_clean_str(fn)).name.lower()
+                for fn in rdata.get("rescued_filenames", [])
+                if _clean_str(fn)
+            }
+            if rescued:
+                blocked -= rescued
+                print(f"  🛟 Resgatadas via {cand}: {len(rescued)} PNG(s) removidos do bloqueio.")
+            break
+        except Exception as exc:
+            print(f"  ⚠️ Falha ao ler {cand}: {str(exc)[:120]}")
+
     return blocked
 
 
@@ -461,13 +486,14 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--master-index", type=Path, default=Path("master_index.csv"))
     parser.add_argument("--quarantine", type=Path, default=Path("quarantine_records.json"))
     parser.add_argument("--visual-gate", type=Path, default=Path("visual_gate_report.csv"))
+    parser.add_argument("--rescue-list", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("species_audit_out"))
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     binding_rows = _read_csv(args.binding)
     desc_rows = _read_csv(args.descriptions)
     index_rows = _read_csv(args.master_index)
-    blocked_pngs = _load_blocked_pngs(args.quarantine, args.visual_gate)
+    blocked_pngs = _load_blocked_pngs(args.quarantine, args.visual_gate, args.rescue_list)
 
     if not binding_rows:
         raise FileNotFoundError(f"Arquivo de binding vazio ou não encontrado: {args.binding}")
