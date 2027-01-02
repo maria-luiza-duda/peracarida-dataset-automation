@@ -60,6 +60,9 @@ env/
 .ipynb_checkpoints/
 .cache/
 
+# Staging local do módulo colaborativo Living Dataset (NUNCA versionar PDFs/PNGs submetidos)
+submissions_staging/
+
 # SO / IDE
 .DS_Store
 Thumbs.db
