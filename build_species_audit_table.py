@@ -75,6 +75,7 @@ OUTPUT_COLUMNS: Tuple[str, ...] = (
     "canonical_view_present",
     "completeness_tier",
     "missing_reason",
+    "missing_reason_refined",
     "binding_perfect",
     "missing_summary",
     "provenance_guard_status",
@@ -241,6 +242,30 @@ def _classify_missing_reason(
     return "LIKELY_LITERATURE_ABSENCE"
 
 
+def _classify_missing_reason_refined(
+    order: str,
+    missing_reason: str,
+    has_lat: bool,
+    has_dor: bool,
+    canonical_present: bool,
+) -> str:
+    """Refina ``LIKELY_LITERATURE_ABSENCE`` em duas subcategorias taxonômicas.
+
+    - ``Amphipoda`` (canônica = ``lateral_body``): tem lateral e falta dorsal -> ``LIKELY_CONVENTION_SINGLE_VIEW``.
+    - ``Isopoda`` e ``Tanaidacea`` (canônica = ``dorsal_body``): tem dorsal e falta lateral -> ``LIKELY_CONVENTION_SINGLE_VIEW``.
+    - ``Cumacea`` e ``Mysida`` (duas vistas comuns) OU qualquer espécie sem a própria vista canônica -> ``TRUE_LITERATURE_ABSENCE``.
+    """
+    if missing_reason != "LIKELY_LITERATURE_ABSENCE":
+        return missing_reason
+    if not canonical_present:
+        return "TRUE_LITERATURE_ABSENCE"
+    if order == "Amphipoda" and has_lat and not has_dor:
+        return "LIKELY_CONVENTION_SINGLE_VIEW"
+    if order in {"Isopoda", "Tanaidacea"} and has_dor and not has_lat:
+        return "LIKELY_CONVENTION_SINGLE_VIEW"
+    return "TRUE_LITERATURE_ABSENCE"
+
+
 def _has_body_desc(row: Dict[str, Any], fallback_desc: Optional[Dict[str, str]]) -> bool:
     filled = 0
     for field in MACROSCOPIC_FIELDS:
@@ -326,6 +351,9 @@ def build_audit_tables(
         canonical_present = _is_canonical_present(canonical_req, has_lat, has_dor)
         tier = _classify_tier(has_lat, has_dor, has_desc, canonical_present)
         missing_reason = _classify_missing_reason(tier, canonical_present, has_desc, lost_lat, lost_dor)
+        missing_reason_refined = _classify_missing_reason_refined(
+            order, missing_reason, has_lat, has_dor, canonical_present
+        )
         perfect = has_lat and has_dor and has_desc
         missing = _classify_missing(has_lat, has_dor, has_desc)
         prov_status = _clean_str(br.get("provenance_guard_status")) or "CHECK_SPECIMEN_MIX"
@@ -344,6 +372,7 @@ def build_audit_tables(
             "canonical_view_present": "SIM" if canonical_present else "NÃO",
             "completeness_tier": tier,
             "missing_reason": missing_reason,
+            "missing_reason_refined": missing_reason_refined,
             "binding_perfect": "SIM" if perfect else "NÃO",
             "missing_summary": missing,
             "provenance_guard_status": prov_status,
@@ -353,6 +382,7 @@ def build_audit_tables(
         c["total"] += 1
         c[tier] += 1
         c[f"reason_{missing_reason}"] += 1
+        c[f"refined_{missing_reason_refined}"] += 1
         if perfect:
             c["perfect"] += 1
         if not has_lat:
@@ -373,6 +403,7 @@ def build_audit_tables(
 
     tier_counter = Counter(r["completeness_tier"] for r in audit_rows)
     reason_counter = Counter(r["missing_reason"] for r in audit_rows)
+    refined_reason_counter = Counter(r["missing_reason_refined"] for r in audit_rows)
 
     audit_rows.sort(
         key=lambda r: (r["order"].lower(), r["genus"].lower(), r["species_name"].lower())
@@ -385,6 +416,7 @@ def build_audit_tables(
         "missing_counter": missing_counter,
         "tier_counter": tier_counter,
         "reason_counter": reason_counter,
+        "refined_reason_counter": refined_reason_counter,
     }
     return audit_rows, summary
 
@@ -394,6 +426,7 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
     missing_counter: Counter[str] = summary["missing_counter"]
     tier_counter: Counter[str] = summary.get("tier_counter", Counter())
     reason_counter: Counter[str] = summary.get("reason_counter", Counter())
+    refined_reason_counter: Counter[str] = summary.get("refined_reason_counter", Counter())
 
     ordered_keys = [o for o in TARGET_ORDERS if o in stats_by_order]
     for o in sorted(stats_by_order.keys()):
@@ -412,8 +445,8 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
         "",
         "## 1. Resumo por Ordem (3 Tiers)",
         "",
-        "| Ordem | Total | `TIER_1_GOLD_DUAL_VIEW` | `TIER_2_SILVER_CANONICAL` | `TIER_3_BRONZE_INCOMPLETE` | `binding_perfect` (histórico) | `CANDIDATE_EXTRACTION_LOSS` | `LIKELY_LITERATURE_ABSENCE` |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Ordem | Total | `TIER_1_GOLD_DUAL_VIEW` | `TIER_2_SILVER_CANONICAL` | `TIER_3_BRONZE_INCOMPLETE` | `binding_perfect` (histórico) | `CANDIDATE_EXTRACTION_LOSS` | `LIKELY_CONVENTION_SINGLE_VIEW` | `TRUE_LITERATURE_ABSENCE` | `LIKELY_LITERATURE_ABSENCE` (legado) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for order in ordered_keys:
         c = stats_by_order[order]
@@ -423,17 +456,20 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
         t3 = c["TIER_3_BRONZE_INCOMPLETE"]
         bp = c["perfect"]
         cand_loss = c["reason_CANDIDATE_EXTRACTION_LOSS"]
+        conv_single = c["refined_LIKELY_CONVENTION_SINGLE_VIEW"]
+        true_abs = c["refined_TRUE_LITERATURE_ABSENCE"]
         lit_abs = c["reason_LIKELY_LITERATURE_ABSENCE"]
         pct = (bp / c["total"] * 100.0) if c["total"] > 0 else 0.0
         lines.append(
             f"| {order} | {c['total']} | {t1} | {t2} | {t3} "
-            f"| {bp} ({pct:.1f}%) | {cand_loss} | {lit_abs} |"
+            f"| {bp} ({pct:.1f}%) | {cand_loss} | {conv_single} | {true_abs} | {lit_abs} |"
         )
     tot_pct = (tot["perfect"] / tot["total"] * 100.0) if tot["total"] > 0 else 0.0
     lines.append(
         f"| **TOTAL** | **{tot['total']}** | **{tot['TIER_1_GOLD_DUAL_VIEW']}** "
         f"| **{tot['TIER_2_SILVER_CANONICAL']}** | **{tot['TIER_3_BRONZE_INCOMPLETE']}** "
         f"| **{tot['perfect']} ({tot_pct:.1f}%)** | **{tot['reason_CANDIDATE_EXTRACTION_LOSS']}** "
+        f"| **{tot['refined_LIKELY_CONVENTION_SINGLE_VIEW']}** | **{tot['refined_TRUE_LITERATURE_ABSENCE']}** "
         f"| **{tot['reason_LIKELY_LITERATURE_ABSENCE']}** |"
     )
 
@@ -449,9 +485,19 @@ def render_summary_markdown(summary: Dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 3. Motivo da Ausência (`missing_reason`)",
+        "## 3. Motivo da Ausência Refinado (`missing_reason_refined`)",
         "",
-        "| Motivo | Quantidade |",
+        "| Motivo Refinado | Quantidade |",
+        "| :--- | ---: |",
+    ])
+    for label, count in refined_reason_counter.most_common():
+        lines.append(f"| `{label}` | {count} |")
+
+    lines.extend([
+        "",
+        "### 3.1. Motivo da Ausência Legado (`missing_reason`)",
+        "",
+        "| Motivo Legado | Quantidade |",
         "| :--- | ---: |",
     ])
     for label, count in reason_counter.most_common():

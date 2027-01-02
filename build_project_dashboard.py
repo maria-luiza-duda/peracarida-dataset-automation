@@ -136,7 +136,7 @@ def _collect_metrics(
     for r in audit_rows:
         order = (r.get("order") or "Other").strip() or "Other"
         tier = (r.get("completeness_tier") or "UNKNOWN").strip()
-        reason = (r.get("missing_reason") or "UNKNOWN").strip()
+        reason = (r.get("missing_reason_refined") or r.get("missing_reason") or "UNKNOWN").strip()
         tier_counts[tier] += 1
         reason_counts[reason] += 1
         by_order[order]["total"] += 1
@@ -463,6 +463,8 @@ def render_dashboard_html(data: Dict[str, object]) -> str:
     const maxR = Math.max(...rEntries.map(([, v]) => v), 1);
     const rColors = {{
       OK: "#16a34a",
+      LIKELY_CONVENTION_SINGLE_VIEW: "#0284c7",
+      TRUE_LITERATURE_ABSENCE: "#475569",
       LIKELY_LITERATURE_ABSENCE: "#64748b",
       CANDIDATE_EXTRACTION_LOSS: "#d97706",
       MISSING_TEXT: "#dc2626",
