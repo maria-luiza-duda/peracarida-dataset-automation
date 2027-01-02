@@ -5,3 +5,4 @@ pymupdf
 pillow
 pandas
 pydantic
+streamlit

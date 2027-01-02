@@ -1,8 +1,23 @@
 # Contribuindo para o Peracarida Multimodal Dataset (*Living Dataset*)
 
-Este guia documenta o fluxo colaborativo **open source** em **3 camadas** para expandir e curar o **Peracarida Multimodal Taxonomic Dataset** (ordens *Amphipoda, Cumacea, Isopoda, Mysida* e *Tanaidacea*) preservando rigorosamente a rastreabilidade científica e os direitos autorais.
+Este guia documenta o fluxo colaborativo **open source** em **3 camadas** para expandir e curar o **Peracarida Multimodal Taxonomic Dataset** (ordens *Amphipoda, Cumacea, Isopoda, Mysida* e *Tanaidacea*), combinando **fila pública de artigos faltantes**, **verificação automática Open Access** e **Legacy Stewardship** para obras históricas.
 
 > **Regra fundamental de direitos autorais:** PDFs originais sob copyright **nunca** são versionados neste repositório GitHub nem redistribuídos no Hugging Face (`malududafran/peracarida-multimodal`). Todos os envios locais ficam isolados na pasta ignorada pelo Git `submissions_staging/<sha256>/`.
+
+---
+
+## Fila de Artigos Faltantes (*Contribua Aqui*)
+
+A primeira aba do aplicativo (`app_contributor.py`) consolida automaticamente as lacunas reais do dataset para orientar novos contribuidores:
+- **Espécies em `TRUE_LITERATURE_ABSENCE` e `CANDIDATE_EXTRACTION_LOSS`** lidas de `species_completeness_audit.csv`;
+- **Referências pendentes / fechadas dos crawlers WoRMS** (ex.: `00_acquisition_crawlers/worms_pendentes_pos_busca_web.csv` e `acquisition_catalog.csv`).
+
+Cada linha exibe espécie/ordem, título/DOI, ano de publicação e flag visual de acesso:
+- **🟢 Open Access** — elegível para extração e recortes abertos;
+- **🔒 Closed Access** — requer passagem pelo Gate de Autoria ou Legacy Stewardship;
+- **❓ Não verificado** — checagem gratuita em tempo real disponível com 1 clique via OpenAlex/Unpaywall/Crossref.
+
+Ao selecionar qualquer item na tabela, o formulário de contribuição é pré-preenchido automaticamente com **DOI, espécie e ano**.
 
 ---
 
@@ -10,72 +25,72 @@ Este guia documenta o fluxo colaborativo **open source** em **3 camadas** para e
 
 ```mermaid
 flowchart TD
-    A["Camada 1: Identidade Acadêmica (ORCID iD)"] --> B["Camada 2: Checagem Automática Open Access (OpenAlex / Unpaywall / Crossref)"]
-    B -->|"Open Access (CC-BY / CC0 / Gold / Green / Hybrid)"| D["Staging Isolado: submissions_staging/&lt;sha256&gt;/ + metadata.json"]
-    B -->|"Closed Access / Não verificado"| C["Camada 3: Gate de Autoria & Licenciamento"]
-    C -->|"ORCID na lista de autores OU cessão formal / metadados apenas"| D
-    C -->|"Sem autorização"| X["Submissão bloqueada (sem redistribuição)"]
+    Q["Aba 1: Artigos Faltantes (TRUE_LITERATURE_ABSENCE + CANDIDATE_EXTRACTION_LOSS + Crawler WoRMS)"] --> A["Camada 1: Identidade Acadêmica (ORCID iD)"]
+    A --> B["Camada 2: Checagem Automática Open Access (OpenAlex / Unpaywall / Crossref)"]
+    B -->|"🟢 Open Access (CC-BY / CC0 / Gold / Green / Hybrid)"| D["Staging Isolado: submissions_staging/&lt;sha256&gt;/ + metadata.json"]
+    B -->|"🔒 Closed Access / ❓ Não verificado"| C["Camada 3: Gate de Autoria & Legacy Stewardship"]
+    C -->|"Autor / Autor Correspondente / Coautor"| D
+    C -->|"Membro do laboratório / Curador institucional (Declaração de Stewardship)"| D
+    C -->|"Terceiro (apenas metadados/coordenadas)"| D
     D --> E["Pipeline Existente: run_daily_batch.py → clean_quarantine_images.py → review_quarantine.html → publish_to_hf.py"]
 ```
 
 ### Camada 1 — Login / Identificação Acadêmica (ORCID iD)
 - Todo contribuidor informa um **ORCID iD** válido no formato `0000-000X-XXXX-XXXX` (verificado pelo dígito verificador **ISO 7064 Mod 11-2**).
-- No MVP local (`app_contributor.py`), o login ORCID é simulado localmente com validação estrutural e de checksum; na futura versão hospedada, o mesmo campo é substituído por autenticação **ORCID OAuth 2.0**.
-- O `orcid_id` fica vinculado permanentemente à submissão para atribuição de crédito acadêmico (Data Paper / Zenodo / CRediT) e auditoria de proveniência.
+- No MVP local (`app_contributor.py`), o login ORCID é simulado localmente com validação estrutural e de checksum; na versão web definitiva, o mesmo campo conecta-se ao **ORCID OAuth 2.0**.
 
 ### Camada 2 — Checagem Automática de Licença Open Access (Sem Chave Paga)
-- Antes de aceitar qualquer PDF ou recorte PNG, o sistema consulta gratuitamente o DOI informado nas APIs públicas:
-  1. **OpenAlex** (`https://api.openalex.org/works/https://doi.org/<doi>`) — status OA (`gold`, `green`, `hybrid`, `bronze`, `closed`), licença detectada e lista de autores/ORCIDs;
-  2. **Unpaywall** (`https://api.unpaywall.org/v2/<doi>?email=<email>`) — verificação complementar de versão OA (requer apenas um e-mail institucional/pessoal no parâmetro `email`, sem chave paga);
-  3. **Crossref** (`https://api.crossref.org/works/<doi>`) — fallback de metadados bibliográficos e licenças.
-- Artigos confirmados como **Open Access** com licença permissiva (`CC-BY`, `CC0`, etc.) seguem diretamente para o staging de processamento.
+- Consulta gratuita por DOI nas APIs públicas:
+  1. **OpenAlex** (`https://api.openalex.org/works/https://doi.org/<doi>`);
+  2. **Unpaywall** (`https://api.unpaywall.org/v2/<doi>?email=<email>`);
+  3. **Crossref** (`https://api.crossref.org/works/<doi>`).
+- Retorna `is_oa`, `oa_status`, licença detectada, ano de publicação, lista de autores/ORCIDs e a flag visual (`🟢 Open Access`, `🔒 Closed Access` ou `❓ Não verificado`).
 
-### Camada 3 — Gate de Autoria para Closed Access & Registro Imutável
-Quando um DOI é identificado como **`closed`** (ou sem licença Open Access confirmada):
-1. **Verificação de autoria:** o sistema verifica automaticamente se o `orcid_id` do contribuidor aparece na lista de autores do DOI (OpenAlex/Crossref).
-2. **Gate de permissão:**
-   - **Autor correspondente/coautor (ORCID confirmado) ou cessão formal pelos autores:** pode submeter o PDF (ou recortes PNG) selecionando `AUTHOR_GRANTED_OPEN_CROPS` (autorizando o uso dos recortes no dataset aberto) ou `METADATA_ONLY_NO_IMAGE_REDISTRIBUTION` (apenas metadados/coordenadas `box_2d_raw`, sem redistribuir PNGs/PDF).
-   - **Terceiro sem cessão formal em artigo Closed Access:** não pode redistribuir imagens/PDF; apenas contribuição de metadados/coordenadas (`METADATA_ONLY_NO_IMAGE_REDISTRIBUTION`) ou indicação do DOI na fila de monitoramento Open Access.
-3. **Registro imutável (`metadata.json`):** cada envio gera obrigatoriamente `submissions_staging/<sha256>/metadata.json` contendo:
-   - `orcid_id` (identificador validado do contribuidor)
-   - `doi` (DOI normalizado do artigo)
-   - `timestamp` (UTC ISO-8601)
-   - `license_choice` (licença/política explicitamente aceita pelo contribuidor)
-   - `sha256` (hash criptográfico do PDF ou do conjunto ordenado de PNGs enviados)
-   - `oa_verification` (snapshot completo da consulta OpenAlex/Unpaywall/Crossref)
-   - `authorship_gate` (resultado da checagem de autoria e declarações marcadas)
-   - `record_sha256` (hash SHA-256 canônico do próprio objeto de auditoria)
+### Camada 3 — Gate de Autoria & *Legacy Stewardship* (Artigos Históricos / Autor Falecido)
+O Gate de Autoria diferencia cinco papéis explícitos:
+1. **Autor**
+2. **Autor Correspondente**
+3. **Coautor**
+4. **Membro do laboratório / Curador institucional (artigo histórico ou autor falecido/inacessível)** — fluxo de ***Legacy Stewardship***:
+   - Exibe aviso explícito sobre responsabilidade legal e editorial (domínio público, obras órfãs/históricas ou autorização curatorial institucional);
+   - Exige o preenchimento obrigatório do **nome da instituição/laboratório/coleção científica** e de uma **justificativa breve**, além do aceite expresso de responsabilidade editorial/legal;
+   - Mantém a proibição absoluta de redistribuir PDFs sob copyright.
+5. **Terceiro sem vínculo autoral** — restrito a `METADATA_ONLY_NO_IMAGE_REDISTRIBUTION` (metadados e coordenadas `box_2d_raw`, sem redistribuição de imagens/PDF).
+
+### Registro Imutável de Auditoria (`metadata.json`)
+Cada submissão cria `submissions_staging/<sha256>/metadata.json` com:
+- `orcid_id`, `contributor_name`, `doi`, `publication_year`, `access_status_flag`, `timestamp` (UTC ISO-8601), `license_choice`, `sha256`;
+- `oa_verification` (snapshot completo da consulta OpenAlex/Unpaywall/Crossref);
+- `authorship_gate`, incluindo `contributor_role` e `stewardship_declaration` (`is_legacy_stewardship`, `institution_or_lab`, `justification`, `legal_responsibility_accepted`);
+- `record_sha256` (hash SHA-256 canônico do próprio registro).
 
 ---
 
-## Como Rodar o MVP Local (`app_contributor.py`)
+## Como Rodar Localmente ou Testar no Celular/Tablet
 
-### 1. Instalar a dependência do MVP
+### Opção 1 — Localmente (Python + Streamlit)
 ```bash
+git checkout feat/living-dataset-orcid
 pip install streamlit
-```
-*(O módulo usa apenas `streamlit` e a biblioteca padrão do Python — `urllib`, `hashlib`, `json`, `csv` — sem exigir chave paga de API e com **0 chamadas à API do Gemini**.)*
-
-### 2. Executar a interface local
-Na raiz do repositório:
-```bash
 streamlit run app_contributor.py
 ```
 
-### 3. Fluxo de uso no navegador
-1. Informe seu **ORCID iD** (Camada 1).
-2. Escolha uma **espécie pendente** carregada de `species_completeness_audit.csv` (ex.: `TIER_3_BRONZE_INCOMPLETE`, `CANDIDATE_EXTRACTION_LOSS` ou `TRUE_LITERATURE_ABSENCE`) **ou** digite um **novo DOI** (Camada 2).
-3. Clique em **Verificar Open Access** para consultar OpenAlex/Unpaywall/Crossref gratuitamente.
-4. Preencha o **Gate de Autoria / Licença** (Camada 3), faça upload do PDF ou dos recortes PNG (`lateral_body` / `dorsal_body`) e clique em **Salvar no Staging**.
+### Opção 2 — Prévia Web Gratuita para Testar no Celular/Tablet (Streamlit Community Cloud)
+1. Acesse [share.streamlit.io](https://share.streamlit.io) e conecte sua conta GitHub.
+2. Clique em **New app** e selecione:
+   - **Repository:** `maria-luiza-duda/peracarida-dataset-automation`
+   - **Branch:** `feat/living-dataset-orcid`
+   - **Main file path:** `app_contributor.py`
+3. Clique em **Deploy** — em ~1 minuto você recebe uma URL HTTPS pública (gratuita) para abrir e testar diretamente no navegador do celular ou tablet, já com a aba **Artigos Faltantes** populada com `species_audit_out/species_completeness_audit.csv` e `00_acquisition_crawlers/worms_pendentes_pos_busca_web.csv`.
+
+*(Alternativamente, o mesmo `app_contributor.py` roda em um **Hugging Face Space** com SDK `Streamlit`.)*
 
 ---
 
 ## Integração com o Pipeline Existente
 
-Os envios salvos em `submissions_staging/<sha256>/` ficam prontos para entrar no fluxo oficial do repositório (sem sobrescrever imagens já travadas no Hugging Face):
-
-1. **Extração multimodal (PDF → descrições + recortes 300 DPI):** `run_daily_batch.py`
-2. **Re-recorte / limpeza não-generativa:** `clean_quarantine_images.py`
-3. **Revisão visual humana (1 clique + pincel):** `build_quarantine_reviewer.py` (`review_quarantine.html`)
-4. **Publicação incremental com trava anti-sobrescrita:** `publish_to_hf.py --rescue-list visual_gate_out/rescue_list.json`
-5. **Auditoria de completude por espécie e dashboard:** `build_species_audit_table.py` e `build_project_dashboard.py`
+1. **Extração multimodal:** `run_daily_batch.py` (sobre `submissions_staging/<sha256>/`)
+2. **Recorte generoso / limpeza:** `clean_quarantine_images.py --generous-raw-only`
+3. **Revisão visual + pincel:** `build_quarantine_reviewer.py` (`review_quarantine.html`)
+4. **Publicação incremental (0 sobrescritas):** `publish_to_hf.py --rescue-list visual_gate_out/rescue_list.json`
+5. **Auditoria e dashboard:** `build_species_audit_table.py` e `build_project_dashboard.py`
